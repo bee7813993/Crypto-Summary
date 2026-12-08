@@ -117,14 +117,17 @@ class Ledger:
     # ------------------------------------------------------------------
 
     def upsert(self, tx: CanonicalTx) -> None:
-        # 衝突時は label / tx_hash も上書きする。ソース側の分類変更は id を変えない
-        # ため、ここで上書きしないと再同期しても既存行に反映されない。label を UI
-        # から編集する経路は無いので利用者の編集を壊す心配は無い（手動追加行は
-        # id の manual: 接頭辞で識別しており label には依存しない）。
+        # 衝突時は timestamp / label / tx_hash も上書きする。ソース側の分類変更や
+        # 日時の解釈の修正（例: bitFlyer CSV の JST→UTC）は id を変えないため、
+        # ここで上書きしないと再取り込み・再同期しても既存行に反映されない。
+        # timestamp や label を UI から編集する経路は無いので利用者の編集を壊す
+        # 心配は無い（手動追加行は id の manual: 接頭辞で識別しており label には
+        # 依存しない）。
         self._conn.execute(
             """
             INSERT INTO transactions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET
+                timestamp       = excluded.timestamp,
                 type            = excluded.type,
                 received_asset  = excluded.received_asset,
                 received_amount = excluded.received_amount,
@@ -360,6 +363,7 @@ class Ledger:
                 """
                 INSERT INTO transactions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET
+                    timestamp       = excluded.timestamp,
                     type            = excluded.type,
                     received_asset  = excluded.received_asset,
                     received_amount = excluded.received_amount,

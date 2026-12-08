@@ -57,6 +57,22 @@ def test_upsert_updates_label_and_tx_hash_on_conflict(ledger):
     assert row.tx_hash == "0xabc"
 
 
+def test_upsert_updates_timestamp_on_conflict(ledger):
+    """同じ id で日時が変わって再投入されたら上書きされる。
+
+    アダプタの日時の解釈を直しても（例: bitFlyer CSV の JST→UTC）id は
+    変わらないため、衝突時に timestamp を上書きしないと再取り込みで直らない。
+    """
+    tx = _tx("1")
+    ledger.upsert(tx.model_copy(update={
+        "timestamp": datetime(2024, 1, 1, 9, 0, tzinfo=timezone.utc)}))
+    ledger.upsert(tx.model_copy(update={
+        "timestamp": datetime(2024, 1, 1, 0, 0, tzinfo=timezone.utc)}))
+
+    assert ledger.count() == 1
+    assert ledger.all()[0].timestamp == datetime(2024, 1, 1, 0, 0, tzinfo=timezone.utc)
+
+
 def test_upsert_many(ledger):
     txs = [_tx(str(i)) for i in range(1, 6)]
     ledger.upsert_many(txs)
@@ -418,6 +434,22 @@ def test_replace_windows_updates_label_on_conflict(ledger):
     row = ledger.all(source="pbr_crawl")[0]
     assert row.label == "bridge_out"
     assert row.tx_hash == "0xabc"
+
+
+def test_replace_windows_updates_timestamp_on_conflict(ledger):
+    """窓外に同じ id の行が残っていても、再投入で timestamp は上書きされる。"""
+    old = _dated_tx(1, source="pbr_crawl")
+    ledger.upsert(old)                                # 窓外: 消えずに衝突する
+    fresh = [old.model_copy(update={"timestamp": old.timestamp.replace(hour=1)})]
+
+    stats = ledger.replace_windows(
+        [(["pbr_crawl"], _W_START, _W_END)], fresh,
+        batch_id="b1", source="pbr_crawl", exchange="pbr_crawl",
+        filename="crawl.json",
+    )
+
+    assert stats == {"deleted": 0, "inserted": 0, "parsed": 1}
+    assert ledger.all(source="pbr_crawl")[0].timestamp == fresh[0].timestamp
 
 
 def test_replace_windows_rolls_back_on_failure(ledger):
