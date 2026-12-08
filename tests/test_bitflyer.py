@@ -103,3 +103,64 @@ def test_collateral_transfer(tmp_path):
     wd  = next(t for t in txs if t.raw["注文 ID"] == "COL2")
     assert dep.type == TxType.TRANSFER and dep.sent_asset == "BTC"
     assert wd.type == TxType.TRANSFER and wd.received_asset == "BTC"
+
+
+# ---------------------------------------------------------------------------
+# 日時: CSV は日本時間（JST）で書かれているので UTC に変換して保持する
+# ---------------------------------------------------------------------------
+
+from datetime import datetime, timezone  # noqa: E402
+
+from crypto_summary.sources.jp.bitflyer import (  # noqa: E402
+    BitflyerCollateralCsvSource,
+    BitflyerConversionCsvSource,
+)
+
+
+def test_trade_history_timestamp_is_jst(tmp_path):
+    """「取引日時」は JST。UTC では 9 時間前になる。"""
+    txs = _load(tmp_path,
+        '"2021/09/15 22:28:41","BTC/JPY","買い","410624","BTC","0.0486977","0",'
+        '"410624","JPY","-20,000","0","","媒介","JOR1",""')
+    assert txs[0].timestamp == datetime(2021, 9, 15, 13, 28, 41, tzinfo=timezone.utc)
+
+
+def test_trade_history_timestamp_crosses_date_boundary(tmp_path):
+    """JST の朝 9 時前は UTC では前日になる（年またぎも同様）。"""
+    txs = _load(tmp_path,
+        '"2022/01/01 06:02:30","BTC","受取","0","BTC","0.00000116","0",'
+        '"0","","0","0","","","RCV1",""')
+    assert txs[0].timestamp == datetime(2021, 12, 31, 21, 2, 30, tzinfo=timezone.utc)
+
+
+def test_trade_history_id_does_not_depend_on_timezone(tmp_path):
+    """id は CSV の文字列から作るので、日時の解釈を直しても既存行と同じ id になる。"""
+    from crypto_summary.core.models import CanonicalTx
+    row = ('"2021/09/15 22:28:41","BTC/JPY","買い","410624","BTC","0.0486977","0",'
+           '"410624","JPY","-20,000","0","","媒介","JOR1",""')
+    tx = _load(tmp_path, row)[0]
+    raw_key = "2021/09/15 22:28:41|買い|BTC|0.0486977|JOR1"
+    assert tx.id == CanonicalTx.make_id("bitflyer", raw_key)
+
+
+def test_collateral_history_timestamp_is_jst(tmp_path):
+    p = tmp_path / "CollateralHistory.csv"
+    p.write_text(
+        "\ufeff日時,通貨等,操作,ペア,取引損益,ファンディングレート,手数料\n"
+        "2024/02/22 08:59:52,JPY,決済,FX_BTC_JPY,1200,0,0\n",
+        encoding="utf-8",
+    )
+    txs = BitflyerCollateralCsvSource("bitflyer_collateral").load(p)
+    assert txs[0].timestamp == datetime(2024, 2, 21, 23, 59, 52, tzinfo=timezone.utc)
+
+
+def test_conversion_history_timestamp_is_jst(tmp_path):
+    p = tmp_path / "ConversionHistory.csv"
+    p.write_text(
+        "\ufeff日時,通貨等,変動量\n"
+        "2017/08/18 14:51:57,JPY,\"-10,000\"\n"
+        "2017/08/18 14:51:57,BTC,0.0218\n",
+        encoding="utf-8",
+    )
+    txs = BitflyerConversionCsvSource("bitflyer_conversion").load(p)
+    assert txs[0].timestamp == datetime(2017, 8, 18, 5, 51, 57, tzinfo=timezone.utc)

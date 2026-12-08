@@ -9,11 +9,12 @@
   ConversionHistory.csv      : 別アダプタ(bitflyer_conversion)で対応
 
 数値は "239,983" のようにカンマ区切り。符号で入出を判定。
+日時は日本時間（JST, UTC+9）で書かれているため、UTC に変換して保持する。
 """
 from __future__ import annotations
 
 import csv
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -23,6 +24,12 @@ from ..base import CsvSourceAdapter
 _DATE_FMT = "%Y/%m/%d %H:%M:%S"
 _DATE_FMT_SHORT = "%Y/%m/%d"
 _ZERO = Decimal("0")
+
+# bitFlyer の CSV（TradeHistory / CollateralHistory / ConversionHistory）の日時は
+# 画面表示と同じ日本時間で、タイムゾーンの表記が無い。CanonicalTx.timestamp は
+# UTC で保持するため JST として解釈してから UTC へ変換する。
+# （API 版 sources/api/bitflyer.py の日時は UTC なので対象外）
+_JST = timezone(timedelta(hours=9))
 
 
 def _d(value: str) -> Decimal:
@@ -36,10 +43,15 @@ def _d(value: str) -> Decimal:
 
 
 def _parse_ts(value: str) -> datetime:
+    """JST の日時文字列を UTC の datetime に変換する。"""
     v = value.strip()
     for fmt in (_DATE_FMT, _DATE_FMT_SHORT):
         try:
-            return datetime.strptime(v, fmt).replace(tzinfo=timezone.utc)
+            return (
+                datetime.strptime(v, fmt)
+                .replace(tzinfo=_JST)
+                .astimezone(timezone.utc)
+            )
         except ValueError:
             continue
     raise ValueError(f"Unknown date format: {value!r}")
