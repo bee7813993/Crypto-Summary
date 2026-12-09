@@ -74,6 +74,8 @@ crypto-summary [--db PATH] <command> [options]
 | `fetch-wallet` | ブロックチェーンAPIから取引履歴を取得する（EVM / Solana / Aptos） |
 | `add` | 手動でトランザクションを1件追加する |
 | `remove` | トランザクションを削除する |
+| `exclude-rejected` | 取引所が却下した取引を、原本と照合して集計から外す |
+| `excluded` | 集計から外した取引（照合記録）の一覧・取り消し |
 | `export` | 外部形式（Koinly 等）にエクスポートする |
 | `clear` | ledger のデータを削除する（再取込前のリセット） |
 | `sources` | `import --exchange` で使えるソース一覧を表示する |
@@ -554,6 +556,47 @@ crypto-summary remove --id a1b2c3d4e5f6 --yes
 
 # CSVファイル全体を取り消す
 crypto-summary remove --file TradeHistory.csv --exchange bitflyer
+```
+
+---
+
+## exclude-rejected — 取引所が却下した取引を集計から外す
+
+```
+crypto-summary exclude-rejected --file FILE --exchange EXCHANGE [--source-id ID] [--id ID ...] [--yes]
+crypto-summary excluded [--restore ID] [--yes]
+```
+
+取引所が「却下」と明示した取引（Nexo の取引明細で Details が `rejected / ...` の行など）は
+実行されていないので、取り込み時に記録しません。ただし以前のバージョンは出金として
+取り込んでいたため、取り込み済みの台帳には残っています。このコマンドはそれを外します。
+
+1. 原本の CSV を取り込みと同じ形式で読み、却下された行を集める
+2. 同じ取引 ID の記録が台帳にあり、取り込んだときの原本の行が今の原本と全列一致するか照合する
+3. 一致したものだけを台帳から外し、照合記録（原本のファイル名・SHA-256・行、外した理由と時刻、外す前の記録）を残す
+
+外す前に照合結果と残高の増減を表示して確認を求めます。外した取引は残高・資産推移・
+エクスポートのすべてから外れ、同じ CSV を取り込み直しても台帳に戻りません。
+`excluded` で照合記録を確認でき、`--restore` で元に戻せます。
+
+| オプション | 説明 |
+|---|---|
+| `--file FILE` | 取引所からダウンロードした原本の CSV |
+| `--exchange EXCHANGE` | CSV の形式（取り込んだときと同じ値。例: `nexo_auto`） |
+| `--source-id ID` | 取り込み先の口座 ID（取り込んだときと同じ値。省略時は exchange 名） |
+| `--id ID` | 対象を絞る（台帳の取引 ID か、取引所の取引 ID）。複数指定可 |
+| `--yes` | 確認プロンプトをスキップ |
+
+```bash
+# 照合結果と残高の増減を見てから外す
+crypto-summary exclude-rejected --file nexo_transactions.csv --exchange nexo_auto
+
+# 1 件だけ外す（取引所の取引 ID でも台帳の ID でもよい）
+crypto-summary exclude-rejected --file nexo_transactions.csv --exchange nexo_auto --id NXT...
+
+# 照合記録を見る / 取り消す
+crypto-summary excluded
+crypto-summary excluded --restore a1b2c3d4e5f67890
 ```
 
 ---

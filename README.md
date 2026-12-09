@@ -103,7 +103,7 @@ crypto-summary web --lan
 | `binance` | Binance スポット履歴 |
 | `bybit` | Bybit（資金調達アカウント履歴／UTA 取引ログ／入出金履歴を自動判定）|
 | `summ` | SUMM の取引レポート（ソースIDと同じ名前の口座の分。その期間は SUMM を正とする）|
-| `nexo_auto` | Nexo（取引明細／先物取引履歴を自動判定）|
+| `nexo_auto` | Nexo（取引明細／先物取引履歴を自動判定。Nexo が却下した取引は記録しない）|
 | `nexo_savings` | Nexo 貯蓄口座 |
 | `nexo_futures` | Nexo 先物取引（実現損益・資金調達料・手数料を記録） |
 | `nexo_spot` / `nexo_dnw` | Nexo Pro スポット取引 / 入出金（貯蓄・先物とは別サービス）|

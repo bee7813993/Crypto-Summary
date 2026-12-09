@@ -778,6 +778,224 @@ def _remove_by_file(ctx: click.Context, filepath: Path, exchange: str | None,
 
 
 # ---------------------------------------------------------------------------
+# exclude-rejected / excluded（取引所が却下した取引を、原本と照合して集計から外す）
+# ---------------------------------------------------------------------------
+
+def _exclusion_effect(tx: CanonicalTx) -> dict[str, Decimal]:
+    """この取引を集計から外したときの残高の増減（資産 → 増減量）。"""
+    effect: dict[str, Decimal] = {}
+    for asset, amount, sign in (
+        (tx.received_asset, tx.received_amount, -1),
+        (tx.sent_asset, tx.sent_amount, 1),
+        (tx.fee_asset, tx.fee_amount, 1),
+    ):
+        if asset and amount:
+            effect[asset] = effect.get(asset, Decimal(0)) + sign * amount
+    return effect
+
+
+def _tx_amounts(tx: CanonicalTx) -> str:
+    parts = []
+    if tx.sent_asset and tx.sent_amount:
+        parts.append(f"-{tx.sent_amount} {tx.sent_asset}")
+    if tx.received_asset and tx.received_amount:
+        parts.append(f"+{tx.received_amount} {tx.received_asset}")
+    if tx.fee_asset and tx.fee_amount:
+        parts.append(f"手数料 {tx.fee_amount} {tx.fee_asset}")
+    return "  ".join(parts) or "-"
+
+
+@cli.command("exclude-rejected")
+@click.option("--file", "filepath", required=True,
+              type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="取引所からダウンロードした原本の CSV")
+@click.option("--exchange", required=True,
+              type=click.Choice(list(EXCHANGE_SOURCES.keys())),
+              help="CSV の形式（取り込んだときと同じ値）")
+@click.option("--source-id", default=None,
+              help="取り込み先の口座 ID（取り込んだときと同じ値。省略時は exchange 名）")
+@click.option("--id", "only_ids", multiple=True, metavar="ID",
+              help="対象を絞る（台帳の取引 ID か、取引所の取引 ID）。複数指定可")
+@click.option("--yes", "-y", is_flag=True, default=False,
+              help="確認プロンプトをスキップ")
+@click.pass_context
+def exclude_rejected_cmd(ctx: click.Context, filepath: Path, exchange: str,
+                         source_id: str | None, only_ids: tuple[str, ...],
+                         yes: bool) -> None:
+    """取引所が却下した取引を、原本と照合してから集計から外す。
+
+    以前のバージョンは、Nexo が却下した出金（Details が rejected / ...）も
+    出金として取り込み、出金額と手数料を残高から引いていた。今は取り込み時に
+    記録しないが、取り込み済みの行は台帳に残っているので、このコマンドで外す。
+
+    \b
+      1. 原本の CSV を取り込みと同じ形式で読み、却下された行を集める
+      2. 同じ取引 ID の記録が台帳にあり、その内容（取り込んだときの原本の行）が
+         いま読んだ原本の行と全列一致するかを照合する
+      3. 一致したものだけを台帳から外し、照合記録（原本のファイル名・SHA-256・
+         行、外した理由と時刻、外す前の記録）を残す
+
+    外した取引は、同じ CSV を取り込み直しても台帳に戻らない。
+    一覧と取り消しは `crypto-summary excluded`。
+
+    \b
+    例:
+      crypto-summary --db data/<利用者>.db exclude-rejected \\
+          --file nexo_transactions.csv --exchange nexo_auto
+    """
+    import hashlib
+
+    sid = source_id or exchange
+    adapter = EXCHANGE_SOURCES[exchange](sid)
+    try:
+        adapter.load(filepath)
+    except ValueError as e:
+        console.print(f"[red]エラー:[/red] {e}")
+        raise click.Abort()
+    rejected = list(getattr(adapter, "rejected", []))
+    if only_ids:
+        wanted = set(only_ids)
+        rejected = [r for r in rejected if r.id in wanted or r.key in wanted]
+        found = {r.id for r in rejected} | {r.key for r in rejected}
+        for missing in sorted(wanted - found):
+            console.print(
+                f"[yellow]原本の却下された行に見つかりません: {missing}[/yellow]")
+    if not rejected:
+        console.print("[yellow]原本に却下された取引はありません。[/yellow]")
+        return
+
+    file_sha256 = hashlib.sha256(filepath.read_bytes()).hexdigest()
+    ledger = Ledger(ctx.obj["db"])
+    try:
+        already = ledger.excluded_ids()
+        targets: list[tuple] = []
+        mismatches: list[tuple] = []
+        table = Table(box=box.SIMPLE_HEAVY, show_lines=False)
+        for col in ("取引所の ID", "台帳の ID", "日時 (UTC)", "原本の状態", "照合"):
+            table.add_column(col)
+        for r in rejected:
+            tx = ledger.get(r.id)
+            if tx is None:
+                verdict = ("[dim]外し済み[/dim]" if r.id in already
+                           else "[dim]台帳になし[/dim]")
+                when = "-"
+            else:
+                when = tx.timestamp.strftime("%Y-%m-%d %H:%M:%S")
+                diff = sorted(
+                    k for k, v in r.row.items()
+                    if k is not None and tx.raw.get(k) != v
+                )
+                if diff:
+                    verdict = "[red]相違あり[/red]"
+                    mismatches.append((r, diff))
+                else:
+                    verdict = f"[green]一致[/green]  {_tx_amounts(tx)}"
+                    targets.append((r, tx))
+            table.add_row(r.key, r.id, when, r.status, verdict)
+        console.print(table)
+        for r, diff in mismatches:
+            console.print(
+                f"[red]外しません[/red]: {r.key} は台帳の記録と原本の行が違います"
+                f"（相違あり: {', '.join(diff)}）。原本のファイルを確かめてください。",
+                soft_wrap=True,
+            )
+
+        if not targets:
+            console.print("[yellow]集計から外す取引はありません。[/yellow]")
+            return
+
+        effect: dict[str, Decimal] = {}
+        for _, tx in targets:
+            for asset, delta in _exclusion_effect(tx).items():
+                effect[asset] = effect.get(asset, Decimal(0)) + delta
+        console.print("外すと残高がこれだけ変わります（口座 "
+                      f"[bold]{sid}[/bold]）:")
+        for asset, delta in sorted(effect.items()):
+            console.print(f"  {asset}: {delta:+f}")
+
+        if not yes and not click.confirm(
+            f"原本と一致した {len(targets)} 件を集計から外します。よろしいですか？"
+        ):
+            console.print("[dim]キャンセルしました。[/dim]")
+            return
+
+        for r, tx in targets:
+            ledger.exclude_transaction(
+                r.id,
+                reason=f"取引所が却下した取引（原本の状態: {r.status}）。"
+                       "実行されていないため集計から外した",
+                evidence={
+                    "exchange": exchange,
+                    "file": filepath.name,
+                    "file_sha256": file_sha256,
+                    "key": r.key,
+                    "status": r.status,
+                    "row": r.row,
+                    "check": "台帳の記録（取り込んだときの原本の行）と原本の行が全列一致",
+                },
+            )
+    finally:
+        ledger.close()
+    console.print(
+        f"[green]✓[/green] {len(targets)} 件を集計から外しました。"
+        "照合記録は `crypto-summary excluded` で確認できます。")
+
+
+@cli.command("excluded")
+@click.option("--restore", "restore_id", default=None, metavar="ID",
+              help="集計に戻す取引の ID（台帳の ID）")
+@click.option("--yes", "-y", is_flag=True, default=False,
+              help="確認プロンプトをスキップ")
+@click.pass_context
+def excluded_cmd(ctx: click.Context, restore_id: str | None, yes: bool) -> None:
+    """集計から外した取引と、その照合記録を表示する。--restore で元に戻す。"""
+    ledger = Ledger(ctx.obj["db"])
+    try:
+        records = ledger.excluded_transactions()
+        if restore_id is not None:
+            rec = next((r for r in records if r["id"] == restore_id), None)
+            if rec is None:
+                console.print(
+                    f"[yellow]集計から外した取引に ID '{restore_id}' はありません。[/yellow]")
+                return
+            tx = rec["tx"]
+            console.print(
+                f"  {tx.timestamp.strftime('%Y-%m-%d %H:%M:%S')} UTC  "
+                f"[cyan]{tx.type.value}[/cyan]  source={tx.source}  "
+                f"{_tx_amounts(tx)}")
+            if not yes and not click.confirm("この取引を集計に戻しますか？"):
+                console.print("[dim]キャンセルしました。[/dim]")
+                return
+            ledger.restore_excluded(restore_id)
+            console.print(f"[green]✓[/green] 集計に戻しました: id={restore_id}")
+            return
+
+        if not records:
+            console.print("[dim]集計から外した取引はありません。[/dim]")
+            return
+        for rec in records:
+            tx, ev = rec["tx"], rec["evidence"]
+            lines = [
+                f"[bold]{rec['id']}[/bold]  口座 {rec['source']}  "
+                f"{tx.timestamp.strftime('%Y-%m-%d %H:%M:%S')} UTC  "
+                f"[cyan]{tx.type.value}[/cyan]  {_tx_amounts(tx)}",
+                f"  理由: {rec['reason']}",
+                f"  外した日時: {rec['excluded_at']}",
+            ]
+            if ev.get("file"):
+                lines.append(
+                    f"  原本: {ev['file']}（SHA-256 {ev.get('file_sha256', '-')}）"
+                    f"  取引所の ID {ev.get('key', '-')}")
+            if ev.get("check"):
+                lines.append(f"  照合: {ev['check']}")
+            for line in lines:
+                # ハッシュやファイル名を途中で折り返さない（照合記録として写せるように）
+                console.print(line, soft_wrap=True)
+    finally:
+        ledger.close()
+
+
+# ---------------------------------------------------------------------------
 # status
 # ---------------------------------------------------------------------------
 

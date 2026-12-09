@@ -62,6 +62,18 @@ CREATE TABLE IF NOT EXISTS inbox_files (
     imported_at  TEXT,
     result_json  TEXT
 );
+-- 集計から外した取引（取引所が却下した出金など）。transactions からは消し、
+-- 元の行（tx: transactions の列を JSON で）と、外した理由・照合に使った原本の
+-- 情報（evidence: JSON）をここに残す。ここにある id は upsert / replace_windows
+-- で台帳に戻らない。
+CREATE TABLE IF NOT EXISTS excluded_transactions (
+    id          TEXT PRIMARY KEY,
+    source      TEXT NOT NULL,
+    excluded_at TEXT NOT NULL,
+    reason      TEXT NOT NULL,
+    evidence    TEXT NOT NULL,
+    tx          TEXT NOT NULL
+);
 """
 
 # 後から足した列。既存の DB には CREATE TABLE IF NOT EXISTS では入らないので、
@@ -116,7 +128,13 @@ class Ledger:
     # Write
     # ------------------------------------------------------------------
 
-    def upsert(self, tx: CanonicalTx) -> None:
+    def upsert(self, tx: CanonicalTx) -> bool:
+        """取引を書き込む。集計から外した取引（excluded_transactions）なら書かずに False。"""
+        # 外した取引は、同じ CSV の取り込み直しや再同期でも戻さない
+        if self._conn.execute(
+            "SELECT 1 FROM excluded_transactions WHERE id=?", (tx.id,)
+        ).fetchone():
+            return False
         # 衝突時は timestamp / label / tx_hash も上書きする。ソース側の分類変更や
         # 日時の解釈の修正（例: bitFlyer CSV の JST→UTC）は id を変えないため、
         # ここで上書きしないと再取り込み・再同期しても既存行に反映されない。
@@ -153,11 +171,11 @@ class Ledger:
             ),
         )
         self._conn.commit()
+        return True
 
     def upsert_many(self, txs: list[CanonicalTx]) -> int:
-        for tx in txs:
-            self.upsert(tx)
-        return len(txs)
+        """書き込んだ件数を返す（集計から外した取引は書かないので数えない）。"""
+        return sum(1 for tx in txs if self.upsert(tx))
 
     def set_cursor(self, source: str, ts: datetime) -> None:
         self._conn.execute(
@@ -209,6 +227,99 @@ class Ledger:
         )
         self._conn.commit()
         return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # 集計から外す（照合記録つき）
+    # ------------------------------------------------------------------
+
+    def exclude_transaction(
+        self, tx_id: str, reason: str, evidence: dict,
+    ) -> dict | None:
+        """取引を集計から外し、照合記録を残す。対象が台帳に無ければ None。
+
+        transactions から行を消すので、残高・資産推移・エクスポートなど台帳を読む
+        すべての集計から外れる。元の行は外した理由・照合に使った原本の情報
+        （evidence）と一緒に excluded_transactions に移す。以後、同じ id の取引は
+        upsert / replace_windows で台帳に戻らない。restore_excluded() で戻せる。
+        """
+        row = self._conn.execute(
+            "SELECT * FROM transactions WHERE id=?", (tx_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        record = {
+            "id": tx_id,
+            "source": row[_COLS.index("source")],
+            "excluded_at": datetime.now(timezone.utc).isoformat(),
+            "reason": reason,
+            "evidence": evidence,
+            "tx": dict(zip(_COLS, row)),
+        }
+        try:
+            self._conn.execute(
+                "INSERT INTO excluded_transactions "
+                "(id, source, excluded_at, reason, evidence, tx) VALUES (?,?,?,?,?,?)",
+                (
+                    record["id"], record["source"], record["excluded_at"], reason,
+                    json.dumps(evidence, ensure_ascii=False, default=str),
+                    json.dumps(record["tx"], ensure_ascii=False),
+                ),
+            )
+            self._conn.execute("DELETE FROM transactions WHERE id=?", (tx_id,))
+            self._conn.execute("DELETE FROM exports WHERE tx_id=?", (tx_id,))
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        return record
+
+    def excluded_ids(self) -> set[str]:
+        """集計から外した取引の id。"""
+        return {
+            r[0] for r in self._conn.execute("SELECT id FROM excluded_transactions")
+        }
+
+    def excluded_transactions(self) -> list[dict]:
+        """集計から外した取引の照合記録（外した順）。
+
+        各要素: id, source, excluded_at, reason, evidence（dict）,
+        tx（外す前の取引。CanonicalTx）。
+        """
+        rows = self._conn.execute(
+            "SELECT id, source, excluded_at, reason, evidence, tx "
+            "FROM excluded_transactions ORDER BY excluded_at, id"
+        ).fetchall()
+        return [
+            {
+                "id": tid, "source": source, "excluded_at": excluded_at,
+                "reason": reason, "evidence": json.loads(evidence),
+                "tx": self._dict_to_tx(json.loads(tx)),
+            }
+            for tid, source, excluded_at, reason, evidence, tx in rows
+        ]
+
+    def restore_excluded(self, tx_id: str) -> bool:
+        """集計から外した取引を元の行のまま台帳に戻す。戻せたら True。"""
+        row = self._conn.execute(
+            "SELECT tx FROM excluded_transactions WHERE id=?", (tx_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        tx = json.loads(row[0])
+        try:
+            self._conn.execute(
+                f"INSERT OR IGNORE INTO transactions ({', '.join(_COLS)}) "
+                f"VALUES ({', '.join('?' for _ in _COLS)})",
+                tuple(tx[c] for c in _COLS),
+            )
+            self._conn.execute(
+                "DELETE FROM excluded_transactions WHERE id=?", (tx_id,)
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        return True
 
     # ------------------------------------------------------------------
     # 期間洗い替え（外部ツールの再取得結果で一定期間を置き換える用途）
@@ -338,7 +449,11 @@ class Ledger:
 
         upsert() はトランザクションごとに commit するため、ここでは同じ SQL を
         インラインで使う。途中で失敗した場合は削除も含めて全て巻き戻す。
+        集計から外した取引（excluded_transactions）は upsert() と同じく入れない。
         """
+        excluded = self.excluded_ids()
+        if excluded:
+            txs = [t for t in txs if t.id not in excluded]
         try:
             deleted = 0
             for sources, start, end_exclusive in delete_specs:
@@ -559,6 +674,13 @@ class Ledger:
         else:
             row = self._conn.execute("SELECT COUNT(*) FROM transactions").fetchone()
         return row[0]
+
+    def get(self, tx_id: str) -> CanonicalTx | None:
+        """id で取引を 1 件取る。無ければ None。"""
+        row = self._conn.execute(
+            "SELECT * FROM transactions WHERE id=?", (tx_id,)
+        ).fetchone()
+        return self._row_to_tx(row) if row else None
 
     def get_cursor(self, source: str) -> datetime | None:
         row = self._conn.execute(
@@ -826,7 +948,10 @@ class Ledger:
     # ------------------------------------------------------------------
 
     def _row_to_tx(self, row: tuple) -> CanonicalTx:
-        d = dict(zip(_COLS, row))
+        return self._dict_to_tx(dict(zip(_COLS, row)))
+
+    @staticmethod
+    def _dict_to_tx(d: dict) -> CanonicalTx:
         return CanonicalTx(
             id=d["id"],
             source=d["source"],

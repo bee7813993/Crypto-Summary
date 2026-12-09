@@ -54,6 +54,18 @@ def test_detect_savings(tmp_path):
     assert src.skip_reasons == {"貯蓄⇔先物ウォレットの振替": 1}
 
 
+def test_detect_savings_forwards_rejected_rows(tmp_path):
+    """却下された出金は自動判定経由でも記録せず、原本の行を控える。"""
+    p = _write(tmp_path, "nexo_transactions.csv", _SAVINGS + (
+        'NXT9,Withdrawal,USDT,-6700.09025500,USDT,6699.99087200,$6690.98,'
+        '0.09938300,USDT,"rejected / USDT withdrawal",2026-10-26 03:05:51\n'))
+    src = NexoAutoCsvSource("Nexo")
+    txs = src.load(p)
+    assert all(t.type != TxType.WITHDRAW for t in txs)
+    assert src.skip_reasons["Nexo が却下した取引（Withdrawal）"] == 1
+    assert [r.key for r in src.rejected] == ["NXT9"]
+
+
 def test_detect_futures(tmp_path):
     p = _write(tmp_path, "nexo_futures_transactions.csv", _FUTURES)
     src = NexoAutoCsvSource("Nexo")

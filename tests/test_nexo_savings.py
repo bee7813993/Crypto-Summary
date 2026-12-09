@@ -12,7 +12,7 @@ import csv, io
 import pytest
 
 from crypto_summary.sources.nexo_savings import NexoSavingsCsvSource
-from crypto_summary.core.models import TxType
+from crypto_summary.core.models import CanonicalTx, TxType
 
 _HEADER = "Transaction,Type,Input Currency,Input Amount,Output Currency,Output Amount,USD Equivalent,Fee,Fee Currency,Details,Date / Time (UTC)"
 
@@ -216,3 +216,80 @@ def test_unrelated_file_names_missing_columns(tmp_path):
     p.write_text("foo,bar,baz\n1,2,3\n", encoding="utf-8")
     with pytest.raises(ValueError, match="必要な列が見つかりません"):
         NexoSavingsCsvSource("nexo_savings").load(p)
+
+
+# --- Nexo が却下した取引（Details が rejected / ...） ------------------------
+# 実データの形をそのまま写した行（ID だけ架空）。却下された出金でも
+# Input Amount（出金額＋手数料）と Fee が入っている。
+
+_REJECTED_WITHDRAWAL = (
+    'NXTREJ01,Withdrawal,USDT,-6700.09025500,USDT,6699.99087200,$6690.98,'
+    '0.09938300,USDT,"rejected / USDT withdrawal",2026-10-26 03:05:51')
+_APPROVED_WITHDRAWAL = (
+    'NXTOK01,Withdrawal,BTC,-0.25507886,BTC,0.25507886,$20390.18,-,-,'
+    '"approved / BTC withdrawal",2026-10-26 01:22:17')
+
+
+def test_rejected_withdrawal_not_recorded(tmp_path):
+    """却下された出金は出金額も手数料も記録しない。完了した出金はそのまま記録する。"""
+    src = NexoSavingsCsvSource("nexo_savings")
+    txs = src.load(_write_csv(tmp_path, _REJECTED_WITHDRAWAL, _APPROVED_WITHDRAWAL))
+
+    assert len(txs) == 1
+    tx = txs[0]
+    assert tx.type == TxType.WITHDRAW
+    assert tx.sent_asset == "BTC"
+    assert tx.sent_amount == Decimal("0.25507886")
+    assert all(t.sent_asset != "USDT" and t.fee_asset != "USDT" for t in txs)
+
+    assert src.skip_reasons == {"Nexo が却下した取引（Withdrawal）": 1}
+    # 取り込み済みの台帳から外すときの照合用に、原本の行を控えている
+    assert len(src.rejected) == 1
+    rej = src.rejected[0]
+    assert rej.key == "NXTREJ01"
+    assert rej.status == "rejected"
+    assert rej.id == CanonicalTx.make_id("nexo_savings", "NXTREJ01")
+    assert rej.row["Details"] == "rejected / USDT withdrawal"
+    assert rej.row["Fee"] == "0.09938300"
+
+
+def test_rejected_dual_investment_lock_not_recorded(tmp_path):
+    """却下された Dual Investment Lock も実行されていないので記録しない。"""
+    src = NexoSavingsCsvSource("nexo_savings")
+    txs = src.load(_write_csv(tmp_path,
+        'NXTREJ02,Dual Investment Lock,USDT,-1000.00000000,USDT,1000.00000000,$999.95,-,-,'
+        '"rejected / Transfer from Savings Wallet to Dual Investment",2026-08-09 23:55:48',
+        'NXTOK02,Dual Investment Lock,USDT,-1000.00000000,USDT,1000.00000000,$999.95,-,-,'
+        '"completed / Transfer from Savings Wallet to Dual Investment",2026-09-24 22:26:08'))
+    assert [t.raw["Transaction"] for t in txs] == ["NXTOK02"]
+    assert src.skip_reasons == {"Nexo が却下した取引（Dual Investment Lock）": 1}
+
+
+@pytest.mark.parametrize("details", [
+    "Rejected / USDT withdrawal",   # 大文字小文字は問わない
+    "rejected",                     # 状態だけの表記
+    "failed / USDT withdrawal",
+    "cancelled / USDT withdrawal",
+])
+def test_not_executed_statuses_are_skipped(tmp_path, details):
+    row = _REJECTED_WITHDRAWAL.replace('"rejected / USDT withdrawal"', f'"{details}"')
+    src = NexoSavingsCsvSource("nexo_savings")
+    assert src.load(_write_csv(tmp_path, row)) == []
+    assert len(src.rejected) == 1
+
+
+def test_executed_statuses_are_recorded(tmp_path):
+    """approved / completed（状態だけの行も含む）は従来どおり記録する。"""
+    txs = _load(tmp_path,
+        _APPROVED_WITHDRAWAL,
+        'NXTOK03,Interest,NEXO,1.5,NEXO,1.5,$1.00,-,-,"completed",2026-01-08 06:00:00',
+        'NXTOK04,Interest,NEXO,1.5,NEXO,1.5,$1.00,-,-,"approved / NEXO Interest Earned",2026-01-09 06:00:00')
+    assert len(txs) == 3
+
+
+def test_rejected_list_resets_between_loads(tmp_path):
+    src = NexoSavingsCsvSource("nexo_savings")
+    src.load(_write_csv(tmp_path, _REJECTED_WITHDRAWAL))
+    src.load(_write_csv(tmp_path, _APPROVED_WITHDRAWAL))
+    assert src.rejected == []
+    assert src.skip_reasons == {}
