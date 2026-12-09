@@ -468,3 +468,111 @@ def test_replace_windows_rolls_back_on_failure(ledger):
     # 削除も投入も巻き戻っている
     assert ledger.count("pbr") == 1
     assert ledger.count("pbr_crawl") == 0
+
+
+# --- 集計から外す（照合記録つき） -------------------------------------------
+
+def _withdraw_with_fee(source: str = "nexo_auto") -> CanonicalTx:
+    """以前のバージョンが Nexo の却下された出金を取り込んでいた形。"""
+    return CanonicalTx(
+        id=CanonicalTx.make_id(source, "NXTREJ01"),
+        source=source,
+        timestamp=datetime(2026, 10, 26, 3, 5, 51, tzinfo=timezone.utc),
+        type=TxType.WITHDRAW,
+        sent_asset="USDT", sent_amount=Decimal("6700.09025500"),
+        fee_asset="USDT", fee_amount=Decimal("0.09938300"),
+        raw={"Transaction": "NXTREJ01", "Details": "rejected / USDT withdrawal"},
+    )
+
+
+def _usdt_deposit(source: str = "nexo_auto") -> CanonicalTx:
+    return CanonicalTx(
+        id=CanonicalTx.make_id(source, "dep"),
+        source=source,
+        timestamp=datetime(2026, 10, 1, tzinfo=timezone.utc),
+        type=TxType.DEPOSIT,
+        received_asset="USDT", received_amount=Decimal("10000"),
+    )
+
+
+def test_exclude_transaction_removes_from_balances_and_keeps_record(ledger):
+    ledger.upsert(_usdt_deposit())
+    tx = _withdraw_with_fee()
+    ledger.upsert(tx)
+    ledger.mark_exported([tx.id], "koinly")
+    assert ledger.balances()["USDT"] == Decimal("3299.810362")
+
+    rec = ledger.exclude_transaction(
+        tx.id, reason="却下", evidence={"file": "a.csv", "key": "NXTREJ01"})
+
+    assert rec is not None
+    # 出金額と手数料の両方が戻る
+    assert ledger.balances()["USDT"] == Decimal("10000")
+    assert ledger.get(tx.id) is None
+    assert ledger.count() == 1
+    records = ledger.excluded_transactions()
+    assert [r["id"] for r in records] == [tx.id]
+    assert records[0]["reason"] == "却下"
+    assert records[0]["evidence"] == {"file": "a.csv", "key": "NXTREJ01"}
+    # 外す前の記録をそのまま残している
+    kept = records[0]["tx"]
+    assert kept.sent_amount == Decimal("6700.09025500")
+    assert kept.fee_amount == Decimal("0.09938300")
+    assert kept.raw["Details"] == "rejected / USDT withdrawal"
+
+
+def test_exclude_unknown_transaction_returns_none(ledger):
+    assert ledger.exclude_transaction("nope", reason="x", evidence={}) is None
+    assert ledger.excluded_ids() == set()
+
+
+def test_excluded_transaction_is_not_resurrected(ledger):
+    """同じ取引を取り込み直しても（upsert / upsert_many / replace_windows）戻らない。"""
+    ledger.upsert(_usdt_deposit())
+    tx = _withdraw_with_fee()
+    ledger.upsert(tx)
+    ledger.exclude_transaction(tx.id, reason="却下", evidence={})
+
+    assert ledger.upsert(tx) is False
+    assert ledger.upsert_many([tx, _usdt_deposit()]) == 1   # 入金だけ書く
+    stats = ledger.replace_windows(
+        [(["nexo_auto"], datetime(2026, 10, 26, tzinfo=timezone.utc),
+          datetime(2026, 10, 27, tzinfo=timezone.utc))],
+        [tx],
+        batch_id="b1", source="nexo_auto", exchange="nexo_auto", filename=None,
+    )
+    assert stats["inserted"] == 0
+    assert ledger.get(tx.id) is None
+    assert ledger.balances()["USDT"] == Decimal("10000")
+
+
+def test_restore_excluded_puts_row_back(ledger):
+    tx = _withdraw_with_fee()
+    ledger.upsert(tx)
+    ledger.exclude_transaction(tx.id, reason="却下", evidence={})
+
+    assert ledger.restore_excluded(tx.id) is True
+    back = ledger.get(tx.id)
+    assert back == tx
+    assert ledger.excluded_ids() == set()
+    assert ledger.restore_excluded(tx.id) is False
+    # 戻したあとは通常どおり上書きできる
+    assert ledger.upsert(tx) is True
+
+
+def test_excluded_table_added_to_existing_db(tmp_path):
+    """既存の台帳（表が無い）を開いても、外す・戻すが使える。"""
+    import sqlite3
+    db = tmp_path / "old.db"
+    Ledger(db).close()
+    con = sqlite3.connect(db)
+    con.execute("DROP TABLE excluded_transactions")
+    con.commit()
+    con.close()
+    led = Ledger(db)
+    try:
+        led.upsert(_withdraw_with_fee())
+        assert led.exclude_transaction(
+            _withdraw_with_fee().id, reason="x", evidence={}) is not None
+    finally:
+        led.close()

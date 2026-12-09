@@ -12,6 +12,10 @@ Input Amount の符号:
     正  = この資産が口座に入ってきた (受取)
     負  = この資産が口座から出ていった (送出)
 
+Details の状態:
+    先頭の状態が rejected の行 (Nexo が却下した取引) は記録しない。
+    詳細は _NOT_EXECUTED_STATUSES を参照。
+
 先物 (Advanced Trading) 関連:
     先物ウォレットは同じ Nexo アカウント内のウォレット (Nexo Pro とは別)。
     そのため貯蓄⇔先物の資金振替 (Transfer To/From Advanced) とボーナス
@@ -28,7 +32,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from ..core.models import CanonicalTx, TxType
-from .base import CsvSourceAdapter, require_columns
+from .base import CsvSourceAdapter, RejectedRow, require_columns
 from .nexo import NexoProCsvSource
 from .nexo_futures import looks_like_futures
 
@@ -121,6 +125,27 @@ _TYPE_MAP: dict[str, tuple[TxType, str | None]] = {
 }
 
 
+# --- 原本の状態（Details 列の先頭） ------------------------------------------
+# Details は「<状態> / <説明>」（例: "approved / USDT withdrawal"）。状態だけの
+# 行（"completed"）もある。2026-12 時点の実データで見た状態は approved /
+# completed / rejected の 3 つ。
+#
+# rejected は Nexo が実行しなかった取引で、資産は動いていない。出金なら
+# Input Amount（出金額＋手数料）は口座に残ったまま。記録すると出金額と手数料の
+# 両方が残高・資産推移・申告用 CSV から引かれてしまうため、種別を問わず記録しない
+# （却下された Dual Investment Lock も同じ。こちらは入出が同額で残高には
+# 影響しないが、実行されていない取引である点は変わらない）。
+# 実データで確かめたのは rejected のみ。failed / cancelled / canceled は同じ意味
+# （実行されていない）の表記が来たときの備え。
+_NOT_EXECUTED_STATUSES = {"rejected", "failed", "cancelled", "canceled"}
+
+
+def _status(row: dict[str, str]) -> str:
+    """Details 列から状態（approved / rejected など）を小文字で取り出す。"""
+    details = (row.get("Details") or "").strip()
+    return details.split("/", 1)[0].strip().lower()
+
+
 def _d(value: str) -> Decimal | None:
     v = value.strip().replace(",", "")
     if not v or v == "-":
@@ -173,6 +198,19 @@ class NexoSavingsCsvSource(CsvSourceAdapter):
 
     def _parse_row(self, row: dict[str, str], idx: int) -> CanonicalTx | None:
         tx_type_str = row["Type"].strip()
+
+        # 却下された取引は種別より先に落とす（実行されていないので何の記録もしない）
+        status = _status(row)
+        if status in _NOT_EXECUTED_STATUSES:
+            key = row["Transaction"].strip()
+            self._reject(
+                RejectedRow(
+                    id=CanonicalTx.make_id(self.source_id, key),
+                    key=key, status=status, row=dict(row),
+                ),
+                f"Nexo が却下した取引（{tx_type_str}）",
+            )
+            return None
 
         if tx_type_str in _SKIP_TYPES:
             return None

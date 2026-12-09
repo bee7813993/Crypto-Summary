@@ -112,6 +112,15 @@ def import_file(
             # reconcile で落とした行（SUMM の期間など）もスキップとして数える
             result.skipped = getattr(adapter, "skipped", 0)
             result.skip_reasons = dict(getattr(adapter, "skip_reasons", {}) or {})
+            # 集計から外した取引（crypto-summary exclude-rejected など）は戻さない。
+            # 台帳側でも書き込まないが、取り込み結果に理由を出すためここで落とす。
+            excluded = ledger.excluded_ids()
+            kept = [t for t in txs if t.id not in excluded]
+            if len(kept) < len(txs):
+                reason = "集計から外した取引（crypto-summary excluded で確認）"
+                result.skip_reasons[reason] = len(txs) - len(kept)
+                result.skipped += len(txs) - len(kept)
+                txs = kept
             if not txs:
                 result.message = "取り込む取引はありませんでした"
                 return result

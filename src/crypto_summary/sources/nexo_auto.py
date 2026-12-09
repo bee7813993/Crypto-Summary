@@ -55,4 +55,5 @@ class NexoAutoCsvSource(CsvSourceAdapter):
         # 自動判定で取り込むのが既定のため、転送しないとスキップ件数が消える
         self.skipped = sub.skipped
         self.skip_reasons = dict(sub.skip_reasons)
+        self.rejected = list(sub.rejected)
         return txs

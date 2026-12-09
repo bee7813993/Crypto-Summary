@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from datetime import timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -9,6 +10,21 @@ from ..core.models import CanonicalTx
 
 if TYPE_CHECKING:
     from ..core.ledger import Ledger
+
+
+@dataclass(frozen=True)
+class RejectedRow:
+    """取引所が却下した（実行されていない）原本の行。
+
+    id   : この行を記録していたら付いていた取引 ID（台帳の照合に使う）
+    key  : 取引所側の取引 ID（Nexo の Transaction など）
+    status: 原本に書かれていた状態（rejected など）
+    row  : 原本の行そのもの
+    """
+    id: str
+    key: str
+    status: str
+    row: dict[str, str]
 
 
 def require_columns(
@@ -74,6 +90,10 @@ class CsvSourceAdapter(ABC):
         self.source_id = source_id
         self.skipped: int = 0
         self.skip_reasons: dict[str, int] = {}
+        # 取引所が「却下」と明示した行（実行されていない取引）。記録はしないが、
+        # 以前のバージョンで取り込み済みの行を台帳から外すとき
+        # （crypto-summary exclude-rejected）に原本として使う。
+        self.rejected: list[RejectedRow] = []
         # reconcile() で置き換えた（台帳から消した）既存の取引の件数
         self.replaced: int = 0
 
@@ -81,11 +101,17 @@ class CsvSourceAdapter(ABC):
         """load() の冒頭で呼ぶ。同一インスタンスの再利用でも件数が累積しない。"""
         self.skipped = 0
         self.skip_reasons = {}
+        self.rejected = []
 
     def _skip(self, reason: str) -> None:
         """記録対象外として落とした行を理由別に計上する。"""
         self.skipped += 1
         self.skip_reasons[reason] = self.skip_reasons.get(reason, 0) + 1
+
+    def _reject(self, row: RejectedRow, reason: str) -> None:
+        """取引所が却下した行として落とす（スキップとして数え、原本の行も控える）。"""
+        self.rejected.append(row)
+        self._skip(reason)
 
     @abstractmethod
     def load(self, path: Path) -> list[CanonicalTx]:
