@@ -76,6 +76,7 @@ crypto-summary [--db PATH] <command> [options]
 | `remove` | トランザクションを削除する |
 | `exclude-rejected` | 取引所が却下した取引を、原本と照合して集計から外す |
 | `excluded` | 集計から外した取引（照合記録）の一覧・取り消し |
+| `aptos-gas` | 取り込み済みの Aptos のガス代を、実際に支払ったウォレットに付け直す |
 | `export` | 外部形式（Koinly 等）にエクスポートする |
 | `clear` | ledger のデータを削除する（再取込前のリセット） |
 | `sources` | `import --exchange` で使えるソース一覧を表示する |
@@ -493,6 +494,10 @@ crypto-summary fetch-wallet --chain aptos \
 > 履歴が多いと途中で失敗します。`APTOS_API_KEY` の設定を推奨します。
 > Aptos は取引ハッシュの代わりに `transaction_version`（チェーン全体で一意の連番）を
 > `tx_hash` として記録します。Aptos Explorer はこの version で参照できます。
+> Aptos のガス代は実際に支払ったアドレスにだけ計上します。スポンサー付き取引
+> （アプリなど別のアドレスがガス代を負担する取引）のガス代は送信元の支出にせず、
+> 支払者のアドレスつきで照合記録（`excluded`）に残します。詳しくは
+> [aptos-gas](#aptos-gas--aptos-のガス代を実際の支払者に付け直す) を参照。
 
 ---
 
@@ -597,6 +602,48 @@ crypto-summary exclude-rejected --file nexo_transactions.csv --exchange nexo_aut
 # 照合記録を見る / 取り消す
 crypto-summary excluded
 crypto-summary excluded --restore a1b2c3d4e5f67890
+```
+
+---
+
+## aptos-gas — Aptos のガス代を実際の支払者に付け直す
+
+```
+crypto-summary aptos-gas [--source-id ID ...] [--address ADDRESS] [--aptos-api-key KEY] [--yes]
+```
+
+Aptos のガス代は、通常の取引では送信元（`sender`）、スポンサー付き取引では署名の
+`fee_payer_address` が支払います。以前のバージョンはガス代をすべて送信元の支出として
+記録していたため、スポンサー付き取引の多いウォレットでは APT 残高が実際より少なく
+出ていました。今は同期のたびに支払者で振り分けます。このコマンドは取り込み済みの
+履歴を直し、残高の差分を確かめるのに使います。
+
+1. 各ウォレットの履歴を Aptos Indexer から取り直し、ガス代ごとに支払者を決める
+   （Indexer の `gas_fee_payer_address`。空なら署名種別で通常の取引かを確かめ、
+   決まらなければ取引原本の `signature.fee_payer_address`）
+2. 台帳のガス代のうち、支払者が別のアドレスのものを照合記録つきで集計から外す
+3. このウォレットが他のアドレスの取引のガス代を払っていて台帳に無いものを足す
+   （台帳に取り込み済みの version の範囲だけ。新しい取引は次の同期で入る）
+4. 支払者を特定できないものは要確認として表示し、台帳は変えない
+
+アドレスは大文字小文字と先頭ゼロを正規化して照合します。ガス代は octa 単位の整数で
+`gas_used × gas_unit_price − storage_fee_refund_octas` として求めます。送受取や両替の行には
+触れません。外したガス代は再同期・再取り込みでも台帳に戻らず、`excluded` で支払者の
+アドレスとともに確認できます。
+
+| オプション | 説明 |
+|---|---|
+| `--source-id ID` | 対象のウォレットの登録名。複数指定可。省略時は登録済みの全 Aptos ウォレット |
+| `--address ADDRESS` | `--source-id` が未登録のときのアドレス（`--source-id` を 1 つだけ指定したとき） |
+| `--aptos-api-key KEY` | Aptos Indexer APIキー（省略時は画面で保存したキー、無ければ匿名） |
+| `--yes` | 確認プロンプトをスキップ |
+
+```bash
+# ウォレットごとの内訳と APT 残高の差分を見てから直す
+crypto-summary --db data/<利用者>.db aptos-gas
+
+# 1 つだけ直す
+crypto-summary --db data/<利用者>.db aptos-gas --source-id my_aptos -y
 ```
 
 ---

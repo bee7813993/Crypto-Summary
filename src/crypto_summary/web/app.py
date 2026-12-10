@@ -1672,6 +1672,8 @@ def _sync_wallet(db_path: str, source_id: str, system_db: str | None = None) -> 
     address = wallet["address"]
     chain = wallet["chain"]
     txs: list[CanonicalTx] = []
+    # Aptos: 別のアドレスが負担したため、このウォレットに計上しないガス代
+    gas_exclusions: list = []
 
     if chain == "solana":
         from ..sources.solana.helius import HeliusApiSource
@@ -1706,14 +1708,23 @@ def _sync_wallet(db_path: str, source_id: str, system_db: str | None = None) -> 
 
         # Aptos Indexer はキーなしでも読める。未設定なら匿名アクセス（レート制限あり）。
         key = wallet.get("aptos_key") or _system_key_or_env(sys_db, "aptos", "APTOS_API_KEY")
+        # ガス代の支払者が自分の別ウォレットか外部スポンサーかを書き分けるため、
+        # 登録済みの Aptos ウォレットを渡す（アドレスは平文なので鍵は要らない）
+        own_wallets = {
+            w["address"]: w["source_id"]
+            for w in store.list_wallets() if w.get("chain") == "aptos"
+        }
         try:
-            adapter = AptosIndexerSource(source_id, address, key)
+            adapter = AptosIndexerSource(source_id, address, key, own_wallets=own_wallets)
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e))
         try:
             txs = adapter.fetch_all(record_gas=True)
         except Exception as e:  # noqa: BLE001
             raise HTTPException(status_code=502, detail=f"Aptos Indexer エラー: {e}")
+        gas_exclusions = list(adapter.excluded_gas)
+        # 支払者を特定できないガス代（要確認）や、他の取引の負担分を確かめられなかった旨
+        warnings.extend(adapter.warnings)
     else:  # evm — 全 EVM チェーンをスキャンしてマージ
         from ..sources.api.etherscan import (
             CHAIN_IDS,
@@ -1757,19 +1768,31 @@ def _sync_wallet(db_path: str, source_id: str, system_db: str | None = None) -> 
                 f"{'・'.join(unsupported)} は現在の Etherscan プランでは取得できません"
             )
 
-    if not txs:
+    if not txs and not gas_exclusions:
         return {"ok": True, "fetched": 0, "imported": 0, "source_id": source_id,
                 "warnings": warnings}
 
     ledger = Ledger(db_path)
     try:
+        if gas_exclusions:
+            from ..sources.aptos.indexer import store_gas_exclusions
+
+            # 以前の版が送信元の支出として記録していた行は照合記録つきで外し、
+            # 新しい取引は照合記録だけを残す（どちらも以後台帳に戻らない）
+            moved = store_gas_exclusions(ledger, gas_exclusions)["moved"]
+            if moved:
+                warnings.append(
+                    f"別のアドレスが負担したガス代 {moved} 件を、このウォレットの集計から"
+                    "外しました（照合記録は CLI の `crypto-summary excluded` で確認できます）。"
+                )
         before = ledger.count(source_id)
         ledger.upsert_many(txs)
         after = ledger.count(source_id)
-        latest_ts = max(t.timestamp for t in txs)
-        cur = ledger.get_cursor(source_id)
-        if cur is None or latest_ts > cur:
-            ledger.set_cursor(source_id, latest_ts)
+        if txs:
+            latest_ts = max(t.timestamp for t in txs)
+            cur = ledger.get_cursor(source_id)
+            if cur is None or latest_ts > cur:
+                ledger.set_cursor(source_id, latest_ts)
     finally:
         ledger.close()
 

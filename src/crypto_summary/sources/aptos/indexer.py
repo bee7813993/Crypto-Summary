@@ -31,28 +31,71 @@ API キー権限:
   transaction_version 昇順のキーセットページング。1ページ最大 _PAGE_SIZE 件を
   取得し、最後の version を次ページの下限（_gte）にする。境界の version は
   次ページと重複しうるので (version, event_index) で重複排除する。
+
+ガス代の支払者:
+  ガス代は「実際に支払ったアドレス」に計上する。通常の取引は送信元（sender）、
+  スポンサー付き取引（署名が fee_payer_signature）は署名の fee_payer_address が払う。
+  Indexer はガス代の行を常に送信元の owner_address で記録し、支払者は
+  gas_fee_payer_address に別に持つ（通常の取引では空）。そのため送信元の履歴に
+  ガス代の行が出ても、スポンサー付きなら送信元の支出ではない。
+
+  - 支払者がこのウォレット → このウォレットのガス代として記録する
+  - 支払者が別のアドレス → 記録しない。台帳の照合記録（excluded_transactions）に
+    支払者つきで残せるよう excluded_gas に控える。支払者が自分の別ウォレットなら、
+    そのウォレットの同期で計上される
+  - 支払者を特定できない → 記録も除外もせず unresolved_gas に控えて警告する（要確認）
+
+  gas_fee_payer_address での絞り込みは Indexer に索引が無くタイムアウトするため、
+  「このウォレットが他人の取引のガス代を払った」分は account_transactions
+  （支払者も含めて関わったアカウントを持つ）から version を集め、その version の
+  ガス代の行の支払者を見て拾う。
+
+  支払者が空のときは、署名種別（user_transactions.parent_signature_type）が
+  fee_payer_signature でないことを確かめてから送信元を支払者とする。スポンサー付き
+  なのに支払者が空、または署名種別が分からないときは取引原本（フルノード REST。
+  古い version は刈り込まれているのでアーカイブノード）を取り直して決める。
+
+  金額は octa（10^-8 APT）の整数で `gas_used × gas_unit_price −
+  storage_fee_refund_octas` を求めてから APT に直す。Indexer のガス代の行の
+  amount は gas_used × gas_unit_price、storage_refund_amount は
+  storage_fee_refund_octas そのもの。
 """
 from __future__ import annotations
 
 import re
 import time
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from ...core.models import CanonicalTx, TxType
 
+if TYPE_CHECKING:
+    from ...core.ledger import Ledger
+
 _ENDPOINT = "https://api.mainnet.aptoslabs.com/v1/graphql"
+# 取引原本（フルノード REST API）。フルノードは古い version を刈り込むので、
+# 410（version_pruned）が返ったらアーカイブノードに聞き直す。
+_REST_ENDPOINT = "https://api.mainnet.aptoslabs.com/v1"
+_ARCHIVE_REST_ENDPOINT = "https://archive.mainnet.aptoslabs.com/v1"
 _ZERO = Decimal("0")
 _DUST = Decimal("0.000001")
+_OCTAS_PER_APT = Decimal(10) ** 8
 _PAGE_SIZE = 100
 _MAX_PAGES = 500      # 100 件 × 500 ページ = 最大 50,000 件
 # 1つの version に _PAGE_SIZE 件超のアクティビティがあるとキーセットが進まなくなる。
 # そのときだけ version 指定で一括取得して次へ進む（下記 _drain_version）。
 _DRAIN_LIMIT = 1000
+# version を _in で並べて問い合わせるときの 1 回あたりの上限
+_IN_BATCH = 100
 _RATE_LIMIT_SLEEP = 0.2
+
+# スポンサー付き取引（ガス代を送信元以外が払う）の署名種別
+_FEE_PAYER_SIGNATURE = "fee_payer_signature"
 
 # APT のネイティブ資産。Coin(v1) 型と FA(v2) メタデータアドレスは同一資産なので統合する。
 # Indexer は移行済み Coin のアクティビティを Coin 型（0x1::aptos_coin::AptosCoin）
@@ -78,10 +121,12 @@ _HEX_RE = re.compile(r"^[0-9a-f]{1,64}$")
 _ACTIVITY_FIELDS = """
     transaction_version
     event_index
+    owner_address
     asset_type
     amount
     type
     is_gas_fee
+    gas_fee_payer_address
     storage_refund_amount
     entry_function_id_str
     transaction_timestamp
@@ -112,12 +157,51 @@ query VersionActivities($owner: String!, $version: bigint!, $limit: Int!) {
 }
 """ % _ACTIVITY_FIELDS
 
+# このウォレットが関わった version の一覧。送信元・受取先に加えて、
+# ガス代を払っただけのアカウント（fee payer）もここに出る。
+_ACCOUNT_VERSIONS_QUERY = """
+query AccountVersions($owner: String!, $after: bigint!, $limit: Int!) {
+  account_transactions(
+    where: {account_address: {_eq: $owner}, transaction_version: {_gt: $after}}
+    order_by: {transaction_version: asc}
+    limit: $limit
+  ) { transaction_version }
+}
+"""
+
+# 指定 version のガス代の行（owner_address は送信元、支払者は gas_fee_payer_address）
+_GAS_ROWS_QUERY = """
+query GasRows($versions: [bigint!]!) {
+  fungible_asset_activities(
+    where: {transaction_version: {_in: $versions}, is_gas_fee: {_eq: true}}
+  ) {%s}
+}
+""" % _ACTIVITY_FIELDS
+
+# 指定 version の署名種別（fee_payer_signature ならスポンサー付き）
+_SIGNATURE_TYPES_QUERY = """
+query SignatureTypes($versions: [bigint!]!) {
+  user_transactions(where: {version: {_in: $versions}}) {
+    version
+    parent_signature_type
+  }
+}
+"""
+
 
 def _d(v: Any) -> Decimal:
     try:
         return Decimal(str(v))
     except (InvalidOperation, TypeError):
         return _ZERO
+
+
+def _octas(v: Any) -> int:
+    """octa 単位の数量を整数で返す（Indexer は数値・文字列のどちらでも返しうる）。"""
+    try:
+        return int(Decimal(str(v)))
+    except (InvalidOperation, TypeError, ValueError):
+        return 0
 
 
 def normalize_address(addr: str) -> str:
@@ -132,6 +216,16 @@ def normalize_address(addr: str) -> str:
     if not _HEX_RE.match(a):
         raise ValueError(f"Aptos アドレスとして解釈できません: {addr}")
     return "0x" + a.rjust(64, "0")
+
+
+def _normalize_or_none(addr: Any) -> str | None:
+    """正規化したアドレス。空・解釈できない値なら None（照合に使えないもの）。"""
+    if not isinstance(addr, str) or not addr.strip():
+        return None
+    try:
+        return normalize_address(addr)
+    except ValueError:
+        return None
 
 
 def _short_asset(asset_type: str) -> str:
@@ -170,6 +264,8 @@ def _server_message(resp: httpx.Response) -> str:
         data = resp.json()
     except ValueError:
         return resp.text.strip()[:200] or f"HTTP {resp.status_code}"
+    if isinstance(data, dict) and data.get("message"):
+        return str(data["message"])[:200]  # フルノード REST のエラー形式
     errors = data.get("errors") if isinstance(data, dict) else None
     if isinstance(errors, list) and errors:
         return "; ".join(
@@ -215,8 +311,138 @@ def _direction(event_type: str) -> int:
     return 0
 
 
+# ----------------------------------------------------------------------
+# ガス代の支払者
+# ----------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class GasCharge:
+    """1 トランザクションのガス代と、それを実際に支払ったアドレス。"""
+
+    version: int
+    timestamp: datetime
+    sender: str                 # 送信元（正規化済み）
+    payer: str | None           # 支払者（正規化済み）。特定できなければ None
+    gas_octas: int              # gas_used × gas_unit_price
+    refund_octas: int           # storage_fee_refund_octas
+    signature_type: str | None  # fee_payer_signature ならスポンサー付き
+    payer_source: str           # 支払者を何で決めたか: indexer / original / unresolved
+    entry_function: str = ""
+    note: str = ""              # 特定できなかった理由
+
+    @property
+    def net_octas(self) -> int:
+        """正味のガス代（octa）= gas_used × gas_unit_price − storage_fee_refund_octas。"""
+        return self.gas_octas - self.refund_octas
+
+    @property
+    def net_apt(self) -> Decimal:
+        return Decimal(self.net_octas) / _OCTAS_PER_APT
+
+    def evidence(self) -> dict[str, Any]:
+        """照合用の記録（台帳の raw / 照合記録の evidence に残す）。"""
+        return {
+            "version": self.version,
+            "sender": self.sender,
+            "gas_payer": self.payer,
+            "signature_type": self.signature_type,
+            "payer_source": self.payer_source,
+            "gas_octas": self.gas_octas,
+            "storage_refund_octas": self.refund_octas,
+            "net_octas": self.net_octas,
+            "entry_function": self.entry_function,
+        }
+
+
+@dataclass(frozen=True)
+class ExcludedGas:
+    """このウォレットが送信した取引だが、別のアドレスが負担したガス代。
+
+    tx は以前の版が送信元の支出として記録していた FEE 行と同じ id・内容。
+    台帳にあれば照合記録つきで集計から外し、無ければ照合記録だけを残す
+    （store_gas_exclusions）。
+    """
+
+    tx: CanonicalTx
+    charge: GasCharge
+    payer_wallet: str | None  # 支払者が自分の別ウォレットならその source_id
+
+    @property
+    def reason(self) -> str:
+        payer = self.charge.payer
+        if self.payer_wallet:
+            return (
+                f"ガス代は自分の別ウォレット「{self.payer_wallet}」（{payer}）が支払った。"
+                "支払った側で計上するため、このウォレットの集計から外した"
+            )
+        return (
+            f"ガス代は外部のアドレス（{payer}）が負担した（スポンサー付き取引）。"
+            "このウォレットの支出ではないため集計から外した"
+        )
+
+    @property
+    def evidence(self) -> dict[str, Any]:
+        check = (
+            "取引原本の signature.fee_payer_address"
+            if self.charge.payer_source == "original"
+            else "Aptos Indexer のガス代の行の gas_fee_payer_address"
+        )
+        return {
+            **self.charge.evidence(),
+            "payer_wallet": self.payer_wallet,
+            "check": f"支払者 = {check}。送信元とは別のアドレス",
+        }
+
+
+def store_gas_exclusions(
+    ledger: Ledger, excluded: list[ExcludedGas],
+) -> dict[str, int]:
+    """別のアドレスが負担したガス代を台帳の照合記録に反映する。
+
+    台帳に以前の版の FEE 行があれば照合記録つきで集計から外し（moved）、
+    無ければ照合記録だけを残す（recorded）。外し済みなら何もしない（already）。
+    どの場合も以後の同期・取り込みで同じ行は台帳に戻らない。
+    """
+    counts = {"moved": 0, "recorded": 0, "already": 0}
+    for item in excluded:
+        counts[ledger.record_excluded(item.tx, item.reason, item.evidence)] += 1
+    return counts
+
+
+def _charge_from_original(
+    tx: dict[str, Any], fallback_refund: int,
+) -> tuple[str, str | None, str | None, int, int]:
+    """取引原本（REST の by_version）から (送信元, 支払者, 署名種別, ガス, 返金) を読む。
+
+    スポンサー付きなのに fee_payer_address が無ければ支払者は None。
+    FeeStatement イベントが無い古い取引は返金額を Indexer の値で補う。
+    """
+    if tx.get("type") != "user_transaction":
+        raise ValueError(f"利用者の取引ではありません（type={tx.get('type')}）")
+    sender = normalize_address(str(tx.get("sender") or ""))
+    sig = tx.get("signature") or {}
+    sig_type = sig.get("type")
+    if sig_type == _FEE_PAYER_SIGNATURE:
+        payer = _normalize_or_none(sig.get("fee_payer_address"))
+    else:
+        payer = sender
+    gas = int(tx["gas_used"]) * int(tx["gas_unit_price"])
+    refund = fallback_refund
+    for ev in tx.get("events") or []:
+        if str(ev.get("type", "")).endswith("::transaction_fee::FeeStatement"):
+            refund = _octas((ev.get("data") or {}).get("storage_fee_refund_octas"))
+            break
+    return sender, payer, sig_type, gas, refund
+
+
 class AptosIndexerSource:
-    """Aptos Indexer GraphQL API で Aptos ウォレットの取引履歴を取得するアダプタ。"""
+    """Aptos Indexer GraphQL API で Aptos ウォレットの取引履歴を取得するアダプタ。
+
+    fetch_all() のあとに次の属性を読める（record_gas=True のとき）:
+      excluded_gas   別のアドレスが負担したため記録しなかったガス代（ExcludedGas）
+      unresolved_gas 支払者を特定できず記録も除外もしなかったガス代（GasCharge）
+      warnings       利用者に見せる注意書き
+    """
 
     def __init__(
         self,
@@ -224,11 +450,22 @@ class AptosIndexerSource:
         wallet_address: str,
         api_key: str | None = None,
         timeout: float = 30.0,
+        own_wallets: Mapping[str, str] | None = None,
     ) -> None:
         self.source_id = source_id
         self.wallet = normalize_address(wallet_address)
         self.api_key = api_key or None
         self.timeout = timeout
+        # 利用者が登録している Aptos ウォレット（アドレス → source_id）。
+        # 支払者が自分の別ウォレットか外部スポンサーかを書き分けるのに使う。
+        self.own_wallets: dict[str, str] = {}
+        for addr, sid in (own_wallets or {}).items():
+            norm = _normalize_or_none(addr)
+            if norm:
+                self.own_wallets[norm] = sid
+        self.excluded_gas: list[ExcludedGas] = []
+        self.unresolved_gas: list[GasCharge] = []
+        self.warnings: list[str] = []
 
     # ------------------------------------------------------------------
     # Public
@@ -236,14 +473,29 @@ class AptosIndexerSource:
 
     def fetch_all(self, record_gas: bool = True) -> list[CanonicalTx]:
         """全取引履歴を取得して CanonicalTx リストを返す。"""
-        return self._build(self._fetch_all_pages(), record_gas)
+        self.excluded_gas = []
+        self.unresolved_gas = []
+        self.warnings = []
+        records = self._fetch_all_pages()
+        if record_gas:
+            records = records + self._gas_paid_for_others(records)
+        txs = self._build(records, record_gas)
+        if self.unresolved_gas:
+            versions = ", ".join(str(c.version) for c in self.unresolved_gas[:10])
+            more = "" if len(self.unresolved_gas) <= 10 else f" ほか {len(self.unresolved_gas) - 10} 件"
+            self.warnings.append(
+                f"ガス代の支払者を特定できない取引が {len(self.unresolved_gas)} 件あります"
+                f"（要確認・version {versions}{more}）。これらのガス代は計上も除外もしていません"
+                "（以前の記録があればそのまま残っています）。時間をおいて同期し直してください。"
+            )
+        return txs
 
     # ------------------------------------------------------------------
     # HTTP（テストでオーバーライド可能）
     # ------------------------------------------------------------------
 
-    def _post(self, query: str, variables: dict[str, Any]) -> list[dict[str, Any]]:
-        """GraphQL を 1 回投げて fungible_asset_activities の配列を返す。"""
+    def _graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        """GraphQL を 1 回投げて data を返す。"""
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -282,7 +534,11 @@ class AptosIndexerSource:
         data = resp.json()
         if data.get("errors"):
             raise RuntimeError(f"Aptos Indexer error: {_server_message(resp)}")
-        return (data.get("data") or {}).get("fungible_asset_activities") or []
+        return data.get("data") or {}
+
+    def _post(self, query: str, variables: dict[str, Any]) -> list[dict[str, Any]]:
+        """GraphQL を 1 回投げて fungible_asset_activities の配列を返す。"""
+        return self._graphql(query, variables).get("fungible_asset_activities") or []
 
     def _request(self, from_version: int) -> list[dict[str, Any]]:
         """1 ページ分（version 昇順・最大 _PAGE_SIZE 件）を取得する。"""
@@ -297,6 +553,58 @@ class AptosIndexerSource:
             _DRAIN_QUERY,
             {"owner": self.wallet, "version": version, "limit": _DRAIN_LIMIT},
         )
+
+    def _account_versions(self) -> list[int]:
+        """このウォレットが関わった version（ガス代を払っただけの取引も含む）。"""
+        versions: list[int] = []
+        after = -1
+        for _ in range(_MAX_PAGES):
+            page = self._graphql(
+                _ACCOUNT_VERSIONS_QUERY,
+                {"owner": self.wallet, "after": after, "limit": _PAGE_SIZE},
+            ).get("account_transactions") or []
+            versions.extend(int(p.get("transaction_version") or 0) for p in page)
+            if len(page) < _PAGE_SIZE:
+                break
+            after = versions[-1]
+        return versions
+
+    def _gas_rows(self, versions: list[int]) -> list[dict[str, Any]]:
+        """指定 version のガス代の行（送信元を問わない）。"""
+        return self._post(_GAS_ROWS_QUERY, {"versions": versions})
+
+    def _signature_types(self, versions: list[int]) -> dict[int, str | None]:
+        """指定 version の署名種別（version → parent_signature_type）。"""
+        rows = self._graphql(
+            _SIGNATURE_TYPES_QUERY, {"versions": versions},
+        ).get("user_transactions") or []
+        return {
+            int(r.get("version") or 0): r.get("parent_signature_type") for r in rows
+        }
+
+    def _fetch_original(self, version: int) -> dict[str, Any]:
+        """取引原本をフルノード REST で取り直す（刈り込み済みならアーカイブノード）。"""
+        headers = {"Accept": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        pruned = ""
+        for base in (_REST_ENDPOINT, _ARCHIVE_REST_ENDPOINT):
+            time.sleep(_RATE_LIMIT_SLEEP)
+            resp = httpx.get(
+                f"{base}/transactions/by_version/{version}",
+                headers=headers, timeout=self.timeout,
+            )
+            if resp.status_code == 410:
+                pruned = _server_message(resp)
+                continue  # このノードでは刈り込み済み → アーカイブノードへ
+            if resp.status_code != 200:
+                raise RuntimeError(f"HTTP {resp.status_code}: {_server_message(resp)}")
+            return resp.json()
+        raise RuntimeError(f"アーカイブノードでも取得できません: {pruned}")
+
+    # ------------------------------------------------------------------
+    # 取得
+    # ------------------------------------------------------------------
 
     def _fetch_all_pages(self) -> list[dict[str, Any]]:
         """全ページを取得してまとめる（version 昇順キーセット + 重複排除）。"""
@@ -330,6 +638,157 @@ class AptosIndexerSource:
                 from_version = last_version
         return all_records
 
+    def _gas_paid_for_others(
+        self, records: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """このウォレットが「他のアドレスが送信した取引」のガス代を払った行。
+
+        このウォレットが送信元の取引のガス代は records に入っている。それ以外で
+        このウォレットが関わった version のガス代の行を引き、支払者がこのウォレット
+        のものだけを返す。失敗しても他の取得結果は活かし、警告を残す。
+        """
+        sender_versions = {
+            int(r.get("transaction_version") or 0)
+            for r in records if r.get("is_gas_fee")
+        }
+        found: list[dict[str, Any]] = []
+        try:
+            versions = sorted({
+                v for v in self._account_versions() if v not in sender_versions
+            })
+            for i in range(0, len(versions), _IN_BATCH):
+                for r in self._gas_rows(versions[i:i + _IN_BATCH]):
+                    if _normalize_or_none(r.get("gas_fee_payer_address")) == self.wallet:
+                        found.append(r)
+        except Exception as e:  # noqa: BLE001 - 本体の取得結果は活かす
+            self.warnings.append(
+                "このウォレットが他の取引のガス代を負担したかを確かめられませんでした"
+                f"（{e}）。負担した分があれば残高に入っていません。"
+                "時間をおいて同期し直してください。"
+            )
+            return []
+        return found
+
+    # ------------------------------------------------------------------
+    # ガス代の支払者を決める
+    # ------------------------------------------------------------------
+
+    def _resolve_gas(self, records: list[dict[str, Any]]) -> dict[int, GasCharge]:
+        """ガス代の行ごとに、実際に支払ったアドレスを決める（version → GasCharge）。"""
+        gas_rows: dict[int, dict[str, Any]] = {}
+        for r in records:
+            if r.get("is_gas_fee"):
+                gas_rows.setdefault(int(r.get("transaction_version") or 0), r)
+
+        charges: dict[int, GasCharge] = {}
+        blank: list[int] = []  # 支払者フィールドが空（通常の取引のはず）
+        for v, r in gas_rows.items():
+            payer = _normalize_or_none(r.get("gas_fee_payer_address"))
+            if payer:
+                charges[v] = self._charge(
+                    v, r, payer=payer, signature_type=_FEE_PAYER_SIGNATURE,
+                    payer_source="indexer")
+            else:
+                blank.append(v)
+        if not blank:
+            return charges
+
+        # 支払者が空 → 署名種別で通常の取引かを確かめる。
+        # 問い合わせに失敗した分は取引原本で確かめる。
+        sig_types: dict[int, str | None] = {}
+        for i in range(0, len(blank), _IN_BATCH):
+            chunk = blank[i:i + _IN_BATCH]
+            try:
+                sig_types.update(self._signature_types(chunk))
+            except Exception:  # noqa: BLE001 - 原本で確かめる
+                pass
+        for v in blank:
+            r = gas_rows[v]
+            sig_type = sig_types.get(v)
+            if sig_type and sig_type != _FEE_PAYER_SIGNATURE:
+                charges[v] = self._charge(
+                    v, r, payer=self._row_sender(r), signature_type=sig_type,
+                    payer_source="indexer")
+            else:
+                # スポンサー付きなのに支払者が無い / 署名種別が分からない
+                charges[v] = self._charge_via_original(v, r, sig_type)
+        return charges
+
+    def _row_sender(self, row: dict[str, Any]) -> str:
+        """ガス代の行の送信元（owner_address）。無ければこのウォレット。"""
+        return _normalize_or_none(row.get("owner_address")) or self.wallet
+
+    def _charge(
+        self, version: int, row: dict[str, Any], *, payer: str | None,
+        signature_type: str | None, payer_source: str, note: str = "",
+    ) -> GasCharge:
+        return GasCharge(
+            version=version,
+            timestamp=_parse_ts(row.get("transaction_timestamp", "")),
+            sender=self._row_sender(row),
+            payer=payer,
+            gas_octas=_octas(row.get("amount")),
+            refund_octas=_octas(row.get("storage_refund_amount")),
+            signature_type=signature_type,
+            payer_source=payer_source,
+            entry_function=row.get("entry_function_id_str") or "",
+            note=note,
+        )
+
+    def _charge_via_original(
+        self, version: int, row: dict[str, Any], sig_type: str | None,
+    ) -> GasCharge:
+        """取引原本を取り直して支払者を決める。決められなければ payer=None（要確認）。"""
+        try:
+            original = self._fetch_original(version)
+            sender, payer, orig_sig, gas, refund = _charge_from_original(
+                original, _octas(row.get("storage_refund_amount")))
+        except Exception as e:  # noqa: BLE001 - 要確認として残す
+            return self._charge(
+                version, row, payer=None, signature_type=sig_type,
+                payer_source="unresolved", note=f"取引原本を取得できません: {e}")
+        if payer is None:
+            return self._charge(
+                version, row, payer=None, signature_type=orig_sig,
+                payer_source="unresolved",
+                note="取引原本にもスポンサーの支払者アドレスがありません")
+        return GasCharge(
+            version=version,
+            timestamp=_parse_ts(row.get("transaction_timestamp", "")),
+            sender=sender,
+            payer=payer,
+            gas_octas=gas,
+            refund_octas=refund,
+            signature_type=orig_sig,
+            payer_source="original",
+            entry_function=row.get("entry_function_id_str") or "",
+        )
+
+    def _gas_entry(self, charge: GasCharge) -> CanonicalTx | None:
+        """このウォレットのガス代として記録する FEE 行。記録しないなら None。
+
+        別のアドレスが払った分は excluded_gas、支払者を特定できない分は
+        unresolved_gas に控える。
+        """
+        if charge.payer is None:
+            self.unresolved_gas.append(charge)
+            return None
+        if charge.net_octas <= 0:
+            return None  # ストレージ返金が上回った取引（負担なし）
+        fee = self._tx(
+            f"{charge.version}|gas", charge.timestamp, TxType.FEE,
+            fee_asset="APT", fee_amount=charge.net_apt, label="gas",
+            tx_hash=str(charge.version), raw=charge.evidence(),
+        )
+        if charge.payer == self.wallet:
+            return fee
+        if charge.sender == self.wallet:
+            self.excluded_gas.append(ExcludedGas(
+                tx=fee, charge=charge,
+                payer_wallet=self.own_wallets.get(charge.payer),
+            ))
+        return None
+
     # ------------------------------------------------------------------
     # 分類ロジック
     # ------------------------------------------------------------------
@@ -342,15 +801,21 @@ class AptosIndexerSource:
         for rec in records:
             grouped.setdefault(int(rec.get("transaction_version") or 0), []).append(rec)
 
+        charges = self._resolve_gas(records) if record_gas else {}
         txs: list[CanonicalTx] = []
         for version in sorted(grouped):
-            txs.extend(self._process(version, grouped[version], record_gas))
+            charge = charges.get(version)
+            fee = self._gas_entry(charge) if charge is not None else None
+            txs.extend(self._process(version, grouped[version], fee))
         return txs
 
     def _process(
-        self, version: int, rows: list[dict[str, Any]], record_gas: bool
+        self, version: int, rows: list[dict[str, Any]], fee: CanonicalTx | None
     ) -> list[CanonicalTx]:
-        """1 トランザクション（= 1 version）を CanonicalTx に変換する。"""
+        """1 トランザクション（= 1 version）を CanonicalTx に変換する。
+
+        fee はこのウォレットが支払ったガス代の行（_gas_entry で決めたもの）。
+        """
         vid = str(version)
         ts = _parse_ts(rows[0].get("transaction_timestamp", ""))
         entry_function = ""
@@ -358,20 +823,16 @@ class AptosIndexerSource:
         # 資産ごとの正味フロー（+ = 受取 / − = 送出）。
         # スワップの往復や DEX 経由の中継も相殺されて正味だけが残る。
         flows: dict[str, Decimal] = {}
-        gas = _ZERO
 
         for r in rows:
             entry_function = entry_function or (r.get("entry_function_id_str") or "")
+            if r.get("is_gas_fee"):
+                continue  # ガス代は支払者を決めたうえで fee として渡される
             symbol, decimals = self._asset_meta(r.get("asset_type") or "", r.get("metadata"))
             if symbol is None:
                 continue  # スパム / メタデータ不明で数量を確定できない
             scale = Decimal(10) ** decimals
             amount = _d(r.get("amount")) / scale
-
-            if r.get("is_gas_fee"):
-                # ガス代は「請求額 − ストレージ返金」が正味の負担。
-                gas += amount - _d(r.get("storage_refund_amount")) / scale
-                continue
 
             sign = _direction(r.get("type") or "")
             if sign == 0:
@@ -380,11 +841,8 @@ class AptosIndexerSource:
 
         results: list[CanonicalTx] = []
 
-        if record_gas and gas > _ZERO:
-            results.append(self._tx(
-                vid + "|gas", ts, TxType.FEE,
-                fee_asset="APT", fee_amount=gas, label="gas", tx_hash=vid,
-            ))
+        if fee is not None:
+            results.append(fee)
 
         received = sorted(
             ((a, v) for a, v in flows.items() if v > _DUST), key=lambda x: x[0])
@@ -486,5 +944,5 @@ class AptosIndexerSource:
             fee_amount=kw.get("fee_amount"),
             label=kw.get("label"),
             tx_hash=kw.get("tx_hash"),
-            raw={},
+            raw=kw.get("raw") or {},
         )
