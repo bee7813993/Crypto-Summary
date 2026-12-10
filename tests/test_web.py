@@ -783,7 +783,10 @@ def test_wallet_sync_aptos_without_key_works(client, monkeypatch):
     used_keys = []
 
     class FakeAptos:
-        def __init__(self, source_id, address, key=None):
+        excluded_gas: list = []
+        warnings: list = []
+
+        def __init__(self, source_id, address, key=None, **kw):
             used_keys.append(key)
 
         def fetch_all(self, record_gas=True):
@@ -805,7 +808,10 @@ def test_wallet_sync_aptos_uses_env_key(client, monkeypatch):
     used_keys = []
 
     class FakeAptos:
-        def __init__(self, source_id, address, key=None):
+        excluded_gas: list = []
+        warnings: list = []
+
+        def __init__(self, source_id, address, key=None, **kw):
             used_keys.append(key)
 
         def fetch_all(self, record_gas=True):

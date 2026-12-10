@@ -337,7 +337,10 @@ def fetch_wallet_cmd(
                 "  .env に APTOS_API_KEY を設定すると安定します（無料）: https://geomi.dev"
             )
         try:
-            adapter = AptosIndexerSource(sid, wallet_address, aptos_api_key)
+            adapter = AptosIndexerSource(
+                sid, wallet_address, aptos_api_key,
+                own_wallets=_registered_aptos_wallets(ctx.obj["db"]),
+            )
         except ValueError as e:
             console.print(f"[red]エラー:[/red] {e}")
             raise click.Abort()
@@ -369,11 +372,25 @@ def fetch_wallet_cmd(
     for warning in getattr(adapter, "warnings", []):
         console.print(f"[yellow]注意:[/yellow] {warning}")
 
-    if not txs:
+    # Aptos: 別のアドレスが負担したガス代（このウォレットには計上しない）
+    gas_exclusions = list(getattr(adapter, "excluded_gas", []))
+    if not txs and not gas_exclusions:
         console.print("[yellow]取引が見つかりませんでした。[/yellow]")
         return
 
     ledger = Ledger(ctx.obj["db"])
+    if gas_exclusions:
+        from .sources.aptos.indexer import store_gas_exclusions
+
+        counts = store_gas_exclusions(ledger, gas_exclusions)
+        console.print(
+            f"別のアドレスが負担したガス代 {len(gas_exclusions)} 件は計上しません"
+            f"（以前の記録を集計から外した {counts['moved']} 件 / "
+            f"照合記録だけ残した {counts['recorded']} 件）。"
+        )
+    if not txs:
+        ledger.close()
+        return
     before = ledger.count(sid)
     ledger.upsert_many(txs)
     after = ledger.count(sid)
@@ -982,6 +999,9 @@ def excluded_cmd(ctx: click.Context, restore_id: str | None, yes: bool) -> None:
                 f"  理由: {rec['reason']}",
                 f"  外した日時: {rec['excluded_at']}",
             ]
+            if tx.tx_hash:
+                # チェーンの取引は Explorer で引ける番号（Aptos は version）
+                lines.append(f"  取引: {tx.tx_hash}")
             if ev.get("file"):
                 lines.append(
                     f"  原本: {ev['file']}（SHA-256 {ev.get('file_sha256', '-')}）"
@@ -993,6 +1013,275 @@ def excluded_cmd(ctx: click.Context, restore_id: str | None, yes: bool) -> None:
                 console.print(line, soft_wrap=True)
     finally:
         ledger.close()
+
+
+# ---------------------------------------------------------------------------
+# aptos-gas（取り込み済みの Aptos のガス代を、実際に支払ったウォレットに付け直す）
+# ---------------------------------------------------------------------------
+
+# .env.example などの値をキーとして送らない（web の _ENV_KEY_PLACEHOLDERS と同じ考え方）
+_KEY_PLACEHOLDERS = frozenset({
+    "your_aptos_api_key_here", "your-aptos-api-key", "your_api_key_here", "changeme",
+})
+
+
+def _registered_aptos_wallets(db: str) -> dict[str, str]:
+    """登録済みの Aptos ウォレット（アドレス → source_id）。読めなければ空。
+
+    アドレスは平文で保存されているのでマスター鍵は要らない。
+    """
+    from .core.secrets import SecretStore
+
+    try:
+        wallets = SecretStore(db).list_wallets()
+    except Exception:  # noqa: BLE001 - 登録が読めなくても取得自体は続ける
+        return {}
+    return {w["address"]: w["source_id"] for w in wallets if w.get("chain") == "aptos"}
+
+
+def _aptos_api_key(db: str, given: str | None) -> str | None:
+    """Aptos のキー: 引数・環境変数 → 画面で保存したシステムキー → なし（匿名）。"""
+    if given and given.strip().lower() not in _KEY_PLACEHOLDERS:
+        return given.strip()
+    from .core.secrets import SecretStore, SecretStoreError
+
+    try:
+        return SecretStore(Path(db).with_name("_system.db")).get_provider_key("aptos")
+    except SecretStoreError:
+        return None  # マスター鍵が無い等。匿名アクセスで続ける
+
+
+def _short_aptos(addr: str | None) -> str:
+    return f"{addr[:6]}…{addr[-4:]}" if addr else "不明"
+
+
+def _aptos_gas_plan(ledger: Ledger, sid: str, adapter, txs: list[CanonicalTx]) -> dict:
+    """台帳のガス代と、支払者で振り分け直した結果を突き合わせる（台帳は変えない）。"""
+    existing = {t.id: t for t in ledger.all(source=sid, tx_type=TxType.FEE.value, limit=None)}
+    excluded_ids = ledger.excluded_ids()
+    versions = [
+        int(t.tx_hash) for t in ledger.all(source=sid, limit=None)
+        if t.tx_hash and t.tx_hash.isdigit()
+    ]
+    # 台帳に取り込み済みの version の範囲（これより新しい取引は次の同期で入る）
+    boundary = max(versions) if versions else -1
+
+    keep, add, amount_fix, stale = [], [], [], []
+    produced: set[str] = set()
+    for tx in txs:
+        if tx.type is not TxType.FEE:
+            continue
+        produced.add(tx.id)
+        old = existing.get(tx.id)
+        if old is not None:
+            (amount_fix if old.fee_amount != tx.fee_amount else keep).append((old, tx))
+        elif tx.id not in excluded_ids and int(tx.tx_hash or -1) <= boundary:
+            add.append(tx)
+    moved = [e for e in adapter.excluded_gas if e.tx.id in existing]
+    record = [
+        e for e in adapter.excluded_gas
+        if e.tx.id not in existing and e.tx.id not in excluded_ids
+    ]
+    already = [e for e in adapter.excluded_gas if e.tx.id in excluded_ids]
+    unresolved_ids = {
+        CanonicalTx.make_id(sid, f"{c.version}|gas") for c in adapter.unresolved_gas
+    }
+    moved_ids = {e.tx.id for e in moved}
+    for tid, old in existing.items():
+        if (old.label == "gas" and tid not in produced and tid not in moved_ids
+                and tid not in unresolved_ids):
+            stale.append(old)
+
+    effect = Decimal(0)  # APT 残高の増減
+    for e in moved:
+        effect += existing[e.tx.id].fee_amount or Decimal(0)
+    for tx in add:
+        effect -= tx.fee_amount or Decimal(0)
+    for old, new in amount_fix:
+        effect += (old.fee_amount or Decimal(0)) - (new.fee_amount or Decimal(0))
+    return {
+        "source": sid, "wallet": adapter.wallet, "existing": existing,
+        "keep": keep, "add": add, "amount_fix": amount_fix, "moved": moved,
+        "record": record, "already": already, "unresolved": list(adapter.unresolved_gas),
+        "stale": stale, "effect": effect, "warnings": list(adapter.warnings),
+        "apt_before": ledger.balances(source=sid).get("APT", Decimal(0)),
+    }
+
+
+def _print_aptos_gas_plan(plan: dict) -> None:
+    def total(items) -> Decimal:
+        return sum((t.fee_amount or Decimal(0) for t in items), Decimal(0))
+
+    existing = plan["existing"]
+    gas_rows = [t for t in existing.values() if t.label == "gas"]
+    console.print(
+        f"\n[bold]{plan['source']}[/bold]  {plan['wallet']}", soft_wrap=True)
+    console.print(f"  台帳のガス代: {len(gas_rows)} 件 {total(gas_rows)} APT")
+    keep = [old for old, _ in plan["keep"]]
+    console.print(f"  このウォレットが支払った（残す）: {len(keep)} 件 {total(keep)} APT")
+    moved_old = [existing[e.tx.id] for e in plan["moved"]]
+    console.print(
+        f"  別のアドレスが負担（集計から外す）: {len(moved_old)} 件 {total(moved_old)} APT")
+    by_payer: dict[tuple[str, str | None], list] = {}
+    for e in plan["moved"]:
+        by_payer.setdefault((e.charge.payer, e.payer_wallet), []).append(existing[e.tx.id])
+    for (payer, own), rows in sorted(by_payer.items(), key=lambda x: str(x[0])):
+        who = f"自分の別ウォレット「{own}」" if own else "外部スポンサー"
+        console.print(
+            f"    支払者 {payer}（{who}）: {len(rows)} 件 {total(rows)} APT", soft_wrap=True)
+    if plan["add"]:
+        console.print(
+            f"  他の取引のガス代を負担（台帳に足す）: {len(plan['add'])} 件 "
+            f"{total(plan['add'])} APT")
+    if plan["amount_fix"]:
+        console.print(f"  [yellow]金額を直す: {len(plan['amount_fix'])} 件[/yellow]")
+    if plan["record"]:
+        console.print(
+            f"  台帳に無い取引の照合記録だけ残す（残高は変わらない）: {len(plan['record'])} 件")
+    if plan["already"]:
+        console.print(f"  [dim]外し済み: {len(plan['already'])} 件[/dim]")
+    if plan["unresolved"]:
+        console.print(
+            f"  [yellow]要確認（支払者を特定できない・台帳は変えない）: "
+            f"{len(plan['unresolved'])} 件[/yellow]")
+        for c in plan["unresolved"]:
+            console.print(f"    version {c.version}: {c.note}", soft_wrap=True)
+    if plan["stale"]:
+        console.print(
+            f"  [yellow]Indexer で見つからない台帳のガス代（変えない）: "
+            f"{len(plan['stale'])} 件[/yellow]")
+    for w in plan["warnings"]:
+        console.print(f"  [yellow]注意:[/yellow] {w}", soft_wrap=True)
+
+    changes = sorted(
+        [("外す", existing[e.tx.id], e.charge.payer) for e in plan["moved"]]
+        + [("足す", t, (t.raw or {}).get("gas_payer")) for t in plan["add"]]
+        + [("金額", new, (new.raw or {}).get("gas_payer")) for _, new in plan["amount_fix"]],
+        key=lambda x: (x[1].timestamp, x[1].tx_hash or ""),
+    )
+    if changes:
+        table = Table(box=box.SIMPLE_HEAVY, show_lines=False)
+        for col in ("処理", "version", "日時 (UTC)", "ガス代 (APT)", "支払者"):
+            table.add_column(col)
+        for action, tx, payer in changes:
+            table.add_row(
+                action, tx.tx_hash or "-", tx.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+                str(tx.fee_amount), _short_aptos(payer))
+        console.print(table)
+    before = plan["apt_before"]
+    console.print(
+        f"  APT 残高: {before} → {before + plan['effect']}（{plan['effect']:+f}）")
+
+
+@cli.command("aptos-gas")
+@click.option("--source-id", "source_ids", multiple=True, metavar="ID",
+              help="対象のウォレットの登録名。複数指定可。省略時は登録済みの全 Aptos ウォレット")
+@click.option("--address", default=None,
+              help="--source-id が未登録のときのアドレス（--source-id を 1 つだけ指定したとき）")
+@click.option("--aptos-api-key", default=None, envvar="APTOS_API_KEY",
+              help="Aptos Indexer APIキー（省略時は画面で保存したキー、無ければ匿名）")
+@click.option("--yes", "-y", is_flag=True, default=False,
+              help="確認プロンプトをスキップ")
+@click.pass_context
+def aptos_gas_cmd(ctx: click.Context, source_ids: tuple[str, ...],
+                  address: str | None, aptos_api_key: str | None, yes: bool) -> None:
+    """取り込み済みの Aptos のガス代を、実際に支払ったウォレットに付け直す。
+
+    以前の版は、ガス代をすべて送信元のウォレットの支出として記録していた。
+    スポンサー付き取引（アプリなど別のアドレスがガス代を負担する）でも送信元から
+    引いていたので、APT 残高が実際より少なく出る。今は同期のたびに支払者で
+    振り分けるが、このコマンドで取り込み済みの範囲を直し、差分を確かめられる。
+
+    \b
+      1. 各ウォレットの履歴を Aptos Indexer から取り直し、ガス代ごとに支払者を決める
+         （Indexer の gas_fee_payer_address、空なら署名種別で通常の取引かを確かめ、
+         決まらなければ取引原本の signature.fee_payer_address）
+      2. 台帳のガス代のうち、支払者が別のアドレスのものを照合記録つきで集計から外す
+      3. このウォレットが他の取引のガス代を払っていて台帳に無いものを足す
+         （台帳に取り込み済みの version の範囲だけ。新しい取引は次の同期で入る）
+      4. 支払者を特定できないものは要確認として表示し、台帳は変えない
+
+    送受取や両替の行には触れない。外したガス代は再同期・再取り込みでも台帳に
+    戻らない。一覧と取り消しは `crypto-summary excluded`。
+
+    \b
+    例:
+      crypto-summary --db data/<利用者>.db aptos-gas            # 差分を見て確認
+      crypto-summary --db data/<利用者>.db aptos-gas --source-id my_aptos -y
+    """
+    from .sources.aptos.indexer import AptosIndexerSource, store_gas_exclusions
+
+    db = ctx.obj["db"]
+    registered = _registered_aptos_wallets(db)
+    by_source = {sid: addr for addr, sid in registered.items()}
+    if address and len(source_ids) != 1:
+        console.print("[red]エラー:[/red] --address は --source-id を 1 つだけ指定したときに使えます。")
+        raise click.Abort()
+    targets: list[tuple[str, str]] = []
+    if source_ids:
+        for sid in source_ids:
+            addr = address or by_source.get(sid)
+            if not addr:
+                console.print(
+                    f"[red]エラー:[/red] Aptos ウォレット '{sid}' は登録されていません。"
+                    "--address でアドレスを指定してください。")
+                raise click.Abort()
+            targets.append((sid, addr))
+    else:
+        targets = sorted((sid, addr) for addr, sid in registered.items())
+    if not targets:
+        console.print("[yellow]Aptos ウォレットが登録されていません。[/yellow]")
+        return
+    own_wallets = dict(registered)
+    for sid, addr in targets:
+        own_wallets.setdefault(addr, sid)
+    key = _aptos_api_key(db, aptos_api_key)
+
+    ledger = Ledger(db)
+    try:
+        plans = []
+        for sid, addr in targets:
+            console.print(f"取得中: [bold]{sid}[/bold] …")
+            try:
+                adapter = AptosIndexerSource(sid, addr, key, own_wallets=own_wallets)
+                txs = adapter.fetch_all(record_gas=True)
+            except Exception as e:  # noqa: BLE001
+                console.print(f"[red]エラー:[/red] {sid}: {e}")
+                raise click.Abort()
+            plans.append(_aptos_gas_plan(ledger, sid, adapter, txs))
+
+        for plan in plans:
+            _print_aptos_gas_plan(plan)
+        if len(plans) > 1:
+            total_effect = sum((p["effect"] for p in plans), Decimal(0))
+            console.print(f"\nAptos ウォレット合計の APT 残高の増減: {total_effect:+f}")
+
+        pending = sum(
+            len(p["moved"]) + len(p["add"]) + len(p["amount_fix"]) + len(p["record"])
+            for p in plans
+        )
+        if not pending:
+            console.print("\n[green]直すガス代はありません。[/green]")
+            return
+        if not yes and not click.confirm("\nこの内容で台帳を直しますか？"):
+            console.print("[dim]キャンセルしました。[/dim]")
+            return
+
+        for plan in plans:
+            counts = store_gas_exclusions(ledger, plan["moved"] + plan["record"])
+            ledger.upsert_many(
+                plan["add"] + [new for _, new in plan["amount_fix"]]
+                + [new for _, new in plan["keep"]]  # 支払者の照合情報（raw）を残す
+            )
+            after = ledger.balances(source=plan["source"]).get("APT", Decimal(0))
+            console.print(
+                f"[green]✓[/green] {plan['source']}: 外した {counts['moved']} 件 / "
+                f"照合記録だけ {counts['recorded']} 件 / 足した {len(plan['add'])} 件 / "
+                f"金額を直した {len(plan['amount_fix'])} 件  "
+                f"APT 残高 {plan['apt_before']} → {after}")
+    finally:
+        ledger.close()
+    console.print("照合記録は `crypto-summary excluded` で確認できます。")
 
 
 # ---------------------------------------------------------------------------

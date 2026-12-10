@@ -134,6 +134,12 @@ class CanonicalTx(BaseModel):
   Aptos は Aptos Indexer GraphQL の `fungible_asset_activities` を使う。
   Aptos は旧 Coin(v1) と Fungible Asset(v2) が同テーブルに統合されているため、
   APT もネイティブ USDC も同じ経路で取得できる。
+- Aptos のガス代は実際に支払ったアドレスに計上する。Indexer はガス代の行を常に
+  送信元の `owner_address` で記録し、スポンサー付き取引の支払者は
+  `gas_fee_payer_address` に持つ。支払者が別のアドレスなら送信元には計上せず、
+  台帳の照合記録（`excluded_transactions`）に支払者つきで残す。他のアドレスの取引の
+  ガス代を払った分は `account_transactions` から version を集めて拾う
+  （`gas_fee_payer_address` での絞り込みは索引が無くタイムアウトする）。
 - Solana の履歴は `token-accounts=balanceChanged` を付けて取得し、SPL トークンの
   フローは `accountData[].tokenBalanceChanges`（ウォレット所有トークンアカウントの
   残高変化）から集計する。SPL トークンはウォレット本体ではなくトークンアカウント

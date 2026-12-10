@@ -273,6 +273,52 @@ class Ledger:
             raise
         return record
 
+    def record_excluded(self, tx: CanonicalTx, reason: str, evidence: dict) -> str:
+        """取引を「集計から外した取引」として記録する。結果を文字列で返す。
+
+        - "moved": 台帳にあった行を exclude_transaction() と同じく照合記録つきで外した
+          （外す前の記録として残るのは台帳にあった行）
+        - "recorded": 台帳に無かったので、照合記録だけを残した（tx の内容を外す前の
+          記録として残す）
+        - "already": 既に外してあるので何もしない（理由・照合の情報も書き換えない）
+
+        どの場合も、以後同じ id の取引は upsert / replace_windows で台帳に戻らない。
+        取り込み時点で集計に入れないと分かっている取引（別のアドレスが負担した
+        ガス代など）を、照合できる形で残すのに使う。
+        """
+        if self._conn.execute(
+            "SELECT 1 FROM excluded_transactions WHERE id=?", (tx.id,)
+        ).fetchone():
+            return "already"
+        if self.exclude_transaction(tx.id, reason, evidence) is not None:
+            return "moved"
+        now = datetime.now(timezone.utc)
+        row = {
+            "id": tx.id, "source": tx.source,
+            "timestamp": tx.timestamp.isoformat(), "type": tx.type.value,
+            "received_asset": tx.received_asset,
+            "received_amount": (
+                str(tx.received_amount) if tx.received_amount is not None else None),
+            "sent_asset": tx.sent_asset,
+            "sent_amount": str(tx.sent_amount) if tx.sent_amount is not None else None,
+            "fee_asset": tx.fee_asset,
+            "fee_amount": str(tx.fee_amount) if tx.fee_amount is not None else None,
+            "label": tx.label, "tx_hash": tx.tx_hash,
+            "raw": json.dumps(tx.raw, default=str),
+            "created_at": now.replace(tzinfo=None).isoformat(),
+        }
+        self._conn.execute(
+            "INSERT INTO excluded_transactions "
+            "(id, source, excluded_at, reason, evidence, tx) VALUES (?,?,?,?,?,?)",
+            (
+                tx.id, tx.source, now.isoformat(), reason,
+                json.dumps(evidence, ensure_ascii=False, default=str),
+                json.dumps(row, ensure_ascii=False),
+            ),
+        )
+        self._conn.commit()
+        return "recorded"
+
     def excluded_ids(self) -> set[str]:
         """集計から外した取引の id。"""
         return {
