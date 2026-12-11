@@ -85,6 +85,12 @@ class ChainNotSupportedError(RuntimeError):
 _PAGE_SIZE = 1000
 # ページング暴走の上限（1,000 件 × 1,000 ページ = 100 万件で打ち切り）。
 _MAX_PAGES = 1000
+# 取得範囲の上限ブロック。どのチェーンの現在のブロック番号よりも十分大きくする。
+# 以前は 99,999,999 を渡していたが、Arbitrum One はすでに 4 億ブロックを超えており、
+# 範囲としてはそれより手前で切れていた。2026-12 時点の Etherscan はこの値を超える
+# ブロックも返しているが、それは API 側の寛容な扱いに頼っているだけなので、
+# 範囲そのものを正しく指定する。
+_END_BLOCK = 9_999_999_999
 
 
 def _ts(unix: str) -> str:
@@ -206,7 +212,7 @@ class EtherscanApiSource(ArbiscanCsvSource):
             "action": action,
             "address": self.wallet,
             "startblock": startblock,
-            "endblock": 99999999,
+            "endblock": _END_BLOCK,
             "page": 1,
             "offset": _PAGE_SIZE,
             "sort": "asc",

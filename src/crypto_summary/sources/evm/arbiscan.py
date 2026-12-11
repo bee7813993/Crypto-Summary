@@ -8,7 +8,7 @@ Arbiscan (arbiscan.io) や Etherscan (etherscan.io) でエクスポートした
   3. Internal Transactions (任意): コントラクト内部 ETH 転送
 
 判定ロジック:
-  DEPOSIT  : 純 ETH 受取 / 単一トークン受取 (Claim含む)
+  DEPOSIT  : 純 ETH 受取 / 内部明細だけの ETH 受取 / 単一トークン受取 (Claim含む)
   WITHDRAW : 純 ETH 送出 / 単一トークン送出
   TRADE    : ETH⇔Token / Token⇔Token スワップ・ETH Wrap
   TRANSFER : LP 流動性追加 (lp_add) / 撤退 (lp_remove) — 複数資産が同時移動
@@ -255,10 +255,15 @@ class ArbiscanCsvSource:
         #   成立しているため通常どおり処理する。ガスは失敗時も消費される。
         reverted = bool(norm and norm.get("ErrCode", "").strip())
 
+        # 日時は通常取引 → ERC-20 → 内部明細の順に取る。自分が送った取引では
+        # なく、他人が実行したコントラクト呼び出しの中で ETH だけを受け取った
+        # TxID は通常取引にも ERC-20 にも載らず、内部明細しか無い。
         if norm:
             ts = _parse_ts(norm["DateTime (UTC)"])
         elif erc:
             ts = _parse_ts(erc[0]["DateTime (UTC)"])
+        elif intern:
+            ts = _parse_ts(intern[0]["DateTime (UTC)"])
         else:
             return []
 
@@ -309,6 +314,19 @@ class ArbiscanCsvSource:
             return results  # Approve 等、資産移動なし
 
         na = self.native_asset  # 可読性のための短縮変数
+
+        # ── 0. 内部明細だけの受取 ────────────────────────────────────
+        # 通常取引にも ERC-20 にも載らず、内部明細でネイティブ通貨だけが届いた
+        # TxID（例: 他人が実行した WETH の unwrap → 送金で ETH が届く）。
+        # 送信者ではないのでガス代は無く、内部明細の日時で受取として記録する。
+        # ラベルは下のフォールバックで内部明細の受取に付けているものと揃える。
+        if norm is None and not has_tok and int_eth_in > _DUST:
+            results.append(self._tx(
+                tx_hash, ts, TxType.DEPOSIT,
+                received_asset=na, received_amount=int_eth_in,
+                label="internal_eth_in", tx_hash=tx_hash,
+            ))
+            return results
 
         # ── 1. 純粋ネイティブ通貨受取 ────────────────────────────────
         if eth_in > _DUST and not has_tok and int_eth_in <= _DUST:
