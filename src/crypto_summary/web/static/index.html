@@ -929,7 +929,7 @@
         <!-- AI エージェント連携（MCP） -->
         <section class="card import-section hidden" id="mcp-section">
           <h2 data-i18n="mcp.title">AI エージェント連携（MCP）</h2>
-          <p class="card-hint" data-i18n="mcp.hint">Claude・Codex・Gemini・Cursor など MCP に対応した AI エージェントから、この台帳を読み取り専用で参照できます。エージェントごとに接続トークンを発行し、設定に書いてください。</p>
+          <p class="card-hint" data-i18n="mcp.hint">Claude・Codex・Gemini・Cursor など MCP に対応した AI エージェントから、この台帳を参照できます。エージェントごとに接続トークンを発行し、設定に書いてください。台帳を変えられるのは、書き込みを許可したトークンだけです。</p>
           <div class="settings-row">
             <label class="settings-label" data-i18n="mcp.endpoint">接続先 URL</label>
             <div class="mcp-copy-row">
@@ -945,6 +945,11 @@
                 data-i18n-placeholder="mcp.labelPlaceholder" placeholder="例: Codex CLI（ノート PC）" autocomplete="off" />
               <button type="button" id="mcp-issue-btn" class="settings-save-btn" data-i18n="mcp.issue">トークンを発行</button>
             </div>
+            <label class="settings-label" style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:8px">
+              <input id="mcp-write" type="checkbox" />
+              <span data-i18n="mcp.allowWrite">書き込みも許可する</span>
+            </label>
+            <p class="settings-hint" data-i18n="mcp.allowWriteHint">取引の追加、手で足した取引の修正・削除、取引を集計から外す・戻す、API 連携とウォレットの同期ができるようになります。売買・送金や、API キー・ウォレットの登録はできません。必要なエージェントにだけ許可してください。</p>
           </div>
           <div id="mcp-new-token" class="mcp-new-token hidden">
             <p class="settings-hint" data-i18n="mcp.newTokenHint">このトークンは今だけ表示されます。閉じる前にエージェントの設定へ貼り付けてください。</p>
@@ -961,10 +966,25 @@
               <thead>
                 <tr>
                   <th data-i18n="mcp.thLabel">名前</th>
+                  <th data-i18n="mcp.thAccess">権限</th>
                   <th data-i18n="mcp.thHint">末尾</th>
                   <th data-i18n="mcp.thCreated">発行日時</th>
                   <th data-i18n="mcp.thLastUsed">最終利用</th>
                   <th data-i18n="th.action">操作</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <h3 class="mcp-subhead" data-i18n="mcp.changesTitle">エージェントによる変更（新しい順）</h3>
+          <div class="table-wrap">
+            <table id="mcp-changes-table">
+              <thead>
+                <tr>
+                  <th data-i18n="mcp.thAt">日時</th>
+                  <th data-i18n="mcp.thActor">トークン</th>
+                  <th data-i18n="mcp.thAction">操作</th>
+                  <th data-i18n="mcp.thDetail">内容</th>
                 </tr>
               </thead>
               <tbody></tbody>

@@ -1117,6 +1117,15 @@ html.light .history-unpriced {
   flex-direction: column;
   gap: 8px;
 }
+.mcp-subhead {
+  font-size: 14px;
+  margin: 20px 0 8px;
+}
+/* 書き込みを許したトークン・台帳を変えた操作は目立たせる */
+.mcp-access-write {
+  color: #f0b849;
+  font-weight: 600;
+}
 .mcp-example {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;

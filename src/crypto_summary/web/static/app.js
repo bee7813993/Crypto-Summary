@@ -3280,16 +3280,21 @@ async function loadMcpTokens() {
   if (!data.available) return;
   document.getElementById("mcp-endpoint").textContent = _mcpEndpoint();
 
+  loadMcpChanges();
   const tokens = data.tokens || [];
   if (tokens.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="5" class="muted">${t("mcp.none")}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">${t("mcp.none")}</td></tr>`;
     return;
   }
   tbody.innerHTML = "";
   tokens.forEach((tok) => {
     const tr = document.createElement("tr");
+    const access = tok.write
+      ? `<span class="mcp-access-write">${t("mcp.accessWrite")}</span>`
+      : escapeHtml(t("mcp.accessRead"));
     tr.innerHTML = `
       <td>${escapeHtml(tok.label)}</td>
+      <td style="white-space:nowrap">${access}</td>
       <td style="white-space:nowrap"><code class="mcp-code" style="overflow-wrap:normal">…${escapeHtml(tok.hint || "")}</code></td>
       <td style="white-space:nowrap">${escapeHtml(tok.created_at ? fmtDate(tok.created_at) : "-")}</td>
       <td style="white-space:nowrap">${escapeHtml(tok.last_used_at ? fmtDate(tok.last_used_at) : t("mcp.neverUsed"))}</td>
@@ -3298,6 +3303,65 @@ async function loadMcpTokens() {
     tr.querySelector("button").addEventListener("click", () => _revokeMcpToken(tok));
     tbody.appendChild(tr);
   });
+}
+
+// エージェントが MCP で台帳を変えた記録。何が変わったかを、エージェントに聞かずに
+// 画面で確かめられるようにする。
+function _mcpTxBrief(tx) {
+  if (!tx) return "";
+  const legs = [];
+  if (tx.received_asset) legs.push(`+${tx.received_amount} ${tx.received_asset}`);
+  if (tx.sent_asset) legs.push(`-${tx.sent_amount} ${tx.sent_asset}`);
+  if (tx.fee_asset) legs.push(`${t("mcp.fee")} ${tx.fee_amount} ${tx.fee_asset}`);
+  return `${fmtDate(tx.timestamp)} ${tx.account} ${_txTypeLabel(tx)} ${legs.join(" ")}`;
+}
+
+function _mcpChangeDetail(ch) {
+  const d = ch.detail || {};
+  switch (ch.action) {
+    case "add":
+    case "restore":
+      return _mcpTxBrief(d.after);
+    case "delete":
+      return _mcpTxBrief(d.before);
+    case "update":
+      return `${_mcpTxBrief(d.before)} → ${_mcpTxBrief(d.after)}`;
+    case "exclude":
+      return `${_mcpTxBrief(d.before)}（${t("mcp.reason")}: ${d.reason || ""}）`;
+    case "sync":
+      if (d.error) return t("mcp.syncFailed", { target: d.target, error: d.error });
+      return t("mcp.syncDone", {
+        target: d.target,
+        imported: d.result ? d.result.total_imported : 0,
+        failed: d.result ? d.result.failed : 0,
+      });
+    default:
+      return "";
+  }
+}
+
+async function loadMcpChanges() {
+  const tbody = document.querySelector("#mcp-changes-table tbody");
+  if (!tbody) return;
+  let data;
+  try {
+    data = await fetchJSON("/api/mcp/changes?limit=50");
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="4" class="muted">${escapeHtml(t("mcp.changesFail", { error: e.message }))}</td></tr>`;
+    return;
+  }
+  const changes = data.changes || [];
+  if (changes.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="4" class="muted">${t("mcp.noChanges")}</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = changes.map((ch) => `
+    <tr>
+      <td style="white-space:nowrap">${escapeHtml(fmtDate(ch.at))}</td>
+      <td>${escapeHtml(ch.actor)}</td>
+      <td style="white-space:nowrap">${escapeHtml(t("mcp.action." + ch.action))}</td>
+      <td>${escapeHtml(_mcpChangeDetail(ch))}</td>
+    </tr>`).join("");
 }
 
 function _showNewMcpToken(token) {
@@ -3318,16 +3382,19 @@ async function _issueMcpToken() {
     input.focus();
     return;
   }
+  const writeBox = document.getElementById("mcp-write");
   btn.disabled = true;
   try {
     const resp = await fetch(apiUrl("/api/mcp/tokens"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ label }),
+      body: JSON.stringify({ label, write: !!(writeBox && writeBox.checked) }),
     });
     const d = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(d.detail || `HTTP ${resp.status}`);
     input.value = "";
+    // 次のトークンまで書き込みを許可したまま発行してしまわないよう、チェックを外しておく
+    if (writeBox) writeBox.checked = false;
     _showNewMcpToken(d.token);
     _mcpResult(true, t("mcp.issued", { label: d.record.label }));
     await loadMcpTokens();
