@@ -63,13 +63,16 @@ _RATE_LIMIT_SLEEP = 0.21
 # polygon で 26〜30 秒かかることを実測している（応答後は 0.5 秒程度に落ち着く）。
 # 30 秒だとその初回にぶつかって取りこぼすため、余裕を持たせる。
 _TIMEOUT = 60.0
-# タイムアウト・接続断・サーバエラー時の試行回数（初回を含む）。
+# タイムアウト・接続断・サーバエラー・一時的な API エラー時の試行回数（初回を含む）。
 _MAX_ATTEMPTS = 3
 # リトライ前の待機秒数（2 回目・3 回目…の順に使い、足りなければ最後の値を繰り返す）。
 _RETRY_WAIT = (1.0, 3.0)
 # 契約プランではそのチェーンを読めないときに API が返す文言の一部。
 # 例: "Free API access is not supported for this chain. Please upgrade your api plan..."
 _UNSUPPORTED_CHAIN_HINT = "not supported for this chain"
+# 呼び出し回数の上限に当たったときに API が返す文言の一部。
+# 例: "Max calls per sec rate limit reached (5/sec)"
+_RATE_LIMIT_HINT = "rate limit"
 
 
 class ChainNotSupportedError(RuntimeError):
@@ -106,6 +109,29 @@ def _method_name(rec: dict[str, Any]) -> str:
     if fn:
         return fn.split("(")[0]
     return (rec.get("methodId") or "").strip()
+
+
+def _transient_api_error(data: dict[str, Any]) -> str | None:
+    """応答は返ったが、時間を置けば直る類のエラーなら理由を返す。それ以外は None。
+
+    - result が空（null・欠落）: 2026-12 に polygon で、同じウォレットの直前の
+      リクエストは通っているのに次だけ `result: null` が返ることがあった。
+      リスト（取引あり・取引なし）でもエラー文でもないので、取引が無いのか
+      取れなかったのかが分からない。
+    - 呼び出し回数の上限: 別の同期と重なると 5 calls/sec を超えることがある。
+
+    無料プラン非対応・アドレス不正・キー不正などのエラー文は、待っても
+    変わらないので対象にしない。
+    """
+    result = data.get("result")
+    if result is None:
+        return (
+            f"結果が空のエラー応答が続きました"
+            f"（status={data.get('status')!r}, message={data.get('message')!r}）"
+        )
+    if data.get("status") != "1" and isinstance(result, str) and _RATE_LIMIT_HINT in result.lower():
+        return f"呼び出し回数の上限に当たり続けました: {result}"
+    return None
 
 
 class EtherscanApiSource(ArbiscanCsvSource):
@@ -173,35 +199,44 @@ class EtherscanApiSource(ArbiscanCsvSource):
             startblock = last_block
         return all_records
 
-    def _fetch(self, params: dict[str, Any], action: str) -> httpx.Response:
-        """一時的な失敗（タイムアウト・接続断・5xx・429）はリトライして応答を返す。
+    def _fetch(self, params: dict[str, Any], action: str) -> dict[str, Any]:
+        """一時的な失敗はリトライして、応答の JSON を返す。
 
-        1 回のタイムアウトで諦めると、そのチェーンの取引が丸ごと欠ける。
+        リトライするのは、タイムアウト・接続断・5xx・429 と、応答は返ったが
+        時間を置けば直る API エラー（結果が空・呼び出し回数の上限。
+        `_transient_api_error` を参照）。
+
+        1 回の失敗で諦めると、そのチェーンの取引が丸ごと欠ける。
         しかも他チェーンが 1 件でも取れていれば同期は成功として報告されるため、
         欠けたことに気づけない。時間を置けば直る類の失敗は再試行する。
 
-        API が応答を返した上でのエラー（無料プラン非対応など）は待っても
-        変わらないのでリトライしない。呼び出し元がそのまま例外にする。
+        それ以外の API エラー（無料プラン非対応など）は待っても変わらないので
+        リトライしない。呼び出し元がそのまま例外にする。
         """
-        last_error: Exception | None = None
+        last_error = ""
         for attempt in range(_MAX_ATTEMPTS):
             if attempt:
                 time.sleep(_RETRY_WAIT[min(attempt - 1, len(_RETRY_WAIT) - 1)])
             time.sleep(_RATE_LIMIT_SLEEP)
+            no_response = f"応答がありませんでした（1 回あたり {self.timeout:.0f} 秒待機）"
             try:
                 resp = httpx.get(_BASE, params=params, timeout=self.timeout)
             except httpx.TransportError as e:  # タイムアウト・接続断など
-                last_error = e
+                last_error = f"{no_response}: {e}"
                 continue
             if resp.status_code == 429 or resp.status_code >= 500:
-                last_error = RuntimeError(f"HTTP {resp.status_code}")
+                last_error = f"{no_response}: HTTP {resp.status_code}"
                 continue
             resp.raise_for_status()
-            return resp
+            data = resp.json()
+            reason = _transient_api_error(data)
+            if reason:
+                last_error = reason
+                continue
+            return data
 
         raise RuntimeError(
-            f"Etherscan API error ({action}): {_MAX_ATTEMPTS} 回試行しても"
-            f"応答がありませんでした（1 回あたり {self.timeout:.0f} 秒待機）: {last_error}"
+            f"Etherscan API error ({action}): {_MAX_ATTEMPTS} 回試行しても{last_error}"
         )
 
     def _request(self, action: str, startblock: int) -> list[dict[str, Any]]:
@@ -218,7 +253,7 @@ class EtherscanApiSource(ArbiscanCsvSource):
             "sort": "asc",
             "apikey": self.api_key,
         }
-        data = self._fetch(params, action).json()
+        data = self._fetch(params, action)
         result = data.get("result")
         # status="0" は「取引なし」(message="No transactions found") かエラー
         if data.get("status") != "1":

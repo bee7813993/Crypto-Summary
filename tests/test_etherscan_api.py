@@ -592,3 +592,103 @@ def test_request_range_reaches_current_arbitrum_blocks(monkeypatch):
     assert [r["blockNumber"] for r in recs] == ["450000000"]
     assert sent[0]["startblock"] == 0
     assert sent[0]["endblock"] > 450_000_000 * 10
+
+
+# ── 応答は返ったが時間を置けば直る API エラー ─────────────────────────────
+#
+# polygon で、同じウォレットの直前のリクエストは通っているのに次だけ
+# `status: "0"` かつ `result: null` が返ることがあった。リトライしないと、
+# そのチェーンの取引が丸ごと欠けたまま同期が終わる。
+
+_NULL = {"status": "0", "message": "NOTOK", "result": None}
+
+
+def test_retries_null_result(monkeypatch):
+    """result が null の応答はリトライし、次が通れば取得できる。"""
+    calls = _install_fake_get(monkeypatch, [_FakeResponse(_NULL), _FakeResponse(_OK)])
+    src = EtherscanApiSource("poly", WALLET, "KEY", 137)
+    assert src._request("txlist", 0) == [{"hash": "0x01"}]
+    assert len(calls) == 2
+
+
+def test_retries_missing_result(monkeypatch):
+    """result そのものが無い応答も、取引なしとは区別してリトライする。"""
+    calls = _install_fake_get(monkeypatch, [
+        _FakeResponse({"status": "0", "message": "NOTOK"}),
+        _FakeResponse(_OK),
+    ])
+    src = EtherscanApiSource("poly", WALLET, "KEY", 137)
+    assert src._request("txlist", 0) == [{"hash": "0x01"}]
+    assert len(calls) == 2
+
+
+def test_null_result_with_ok_status_is_not_treated_as_no_transactions(monkeypatch):
+    """status が "1" でも result が null なら取引なし（空リスト）にせずリトライする。"""
+    calls = _install_fake_get(monkeypatch, [
+        _FakeResponse({"status": "1", "message": "OK", "result": None}),
+        _FakeResponse(_OK),
+    ])
+    src = EtherscanApiSource("poly", WALLET, "KEY", 137)
+    assert src._request("txlist", 0) == [{"hash": "0x01"}]
+    assert len(calls) == 2
+
+
+def test_gives_up_on_repeated_null_result(monkeypatch):
+    """null が続いたら、空の応答だったと分かるエラーにする（"None" だけにしない）。"""
+    calls = _install_fake_get(monkeypatch, [_FakeResponse(_NULL)])
+    src = EtherscanApiSource("poly", WALLET, "KEY", 137)
+    with pytest.raises(RuntimeError, match=r"3 回試行しても結果が空のエラー応答が続きました") as exc:
+        src._request("txlistinternal", 0)
+    assert "txlistinternal" in str(exc.value)
+    assert "NOTOK" in str(exc.value)
+    assert not isinstance(exc.value, _es.ChainNotSupportedError)
+    assert len(calls) == _es._MAX_ATTEMPTS
+
+
+def test_retries_rate_limit_message(monkeypatch):
+    """呼び出し回数の上限に当たった応答も、待てば通るのでリトライする。"""
+    calls = _install_fake_get(monkeypatch, [
+        _FakeResponse({
+            "status": "0", "message": "NOTOK",
+            "result": "Max calls per sec rate limit reached (5/sec)",
+        }),
+        _FakeResponse(_OK),
+    ])
+    src = EtherscanApiSource("eth", WALLET, "KEY", 1)
+    assert src._request("txlist", 0) == [{"hash": "0x01"}]
+    assert len(calls) == 2
+
+
+def test_does_not_retry_permanent_api_error(monkeypatch):
+    """アドレス不正など待っても変わらないエラー文はリトライしない。"""
+    calls = _install_fake_get(monkeypatch, [_FakeResponse({
+        "status": "0", "message": "NOTOK", "result": "Error! Invalid address format",
+    })])
+    src = EtherscanApiSource("poly", WALLET, "KEY", 137)
+    with pytest.raises(RuntimeError, match="Invalid address format"):
+        src._request("tokentx", 0)
+    assert len(calls) == 1
+
+
+def test_null_result_mid_fetch_does_not_drop_chain(monkeypatch):
+    """txlist は通り、txlistinternal だけ一度 null が返っても、そのチェーンの取引が揃う。"""
+    normal = {
+        "hash": "0x20", "blockNumber": "100", "timeStamp": "1787000000",
+        "from": OTHER, "to": WALLET, "value": "1000000000000000000",
+        "gasUsed": "21000", "gasPrice": "1000000000", "isError": "0", "functionName": "",
+    }
+    calls = _install_fake_get(monkeypatch, [
+        _FakeResponse({"status": "1", "message": "OK", "result": [normal]}),
+        _FakeResponse(_NULL),
+        _FakeResponse({"status": "1", "message": "OK",
+                       "result": [_internal_rec("0x21", WALLET, "2512345678901234", block="101")]}),
+        _FakeResponse({"status": "0", "message": "No transactions found", "result": []}),
+    ])
+    src = EtherscanApiSource("poly", WALLET, "KEY", 137)
+    txs = src.fetch_all()
+    assert [c["action"] for c in calls] == ["txlist", "txlistinternal", "txlistinternal", "tokentx"]
+    by_hash = {t.tx_hash: t for t in txs}
+    assert set(by_hash) == {"0x20", "0x21"}
+    assert by_hash["0x21"].type == TxType.DEPOSIT
+    assert by_hash["0x21"].received_asset == "MATIC"
+    assert by_hash["0x21"].received_amount == Decimal("0.002512345678901234")
