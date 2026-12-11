@@ -509,3 +509,28 @@ def test_is_bridge_out_method_accepts_selectors():
     assert _is_bridge_out_method("0x1019d654")  # Portal transferTokensWithRelay
     assert not _is_bridge_out_method("0x12345678")
     assert not _is_bridge_out_method("")
+
+
+# ── 内部明細だけの TxID（Normal / ERC-20 の CSV に載らない受取）──────────
+
+def test_internal_only_eth_receive(tmp_path):
+    """Internal Transactions の CSV にしか無い TxID も、その明細の日時で受取として残る。"""
+    h_normal = _hash(17)
+    h_internal = _hash(18)
+    n = _normal(tmp_path,
+        f'"{h_normal}","1","1","2026-08-01 00:00:00","{OTHER}","{WALLET}","","0.1","0","0","0.0001","0.1","4000","","","Transfer"')
+    i = _internal(tmp_path,
+        # 自分宛てではない明細（同じ TxID の別の内部呼び出し）
+        f'"{h_internal}","1","1","2026-08-17 20:53:20","{OTHER}","{OTHER}","0","{WETH_ADDR}","{OTHER}","","0","0","0","4000","0","","call"',
+        # 自分宛ての明細
+        f'"{h_internal}","1","1","2026-08-17 20:53:20","{OTHER}","{OTHER}","0","{OTHER}","{WALLET}","","0.002512345678901234","0","0","4000","0","","call"')
+    txs = _src().load_multi(n, internal_path=i, record_gas=True)
+    got = [t for t in txs if t.tx_hash == h_internal]
+    assert len(got) == 1
+    tx = got[0]
+    assert tx.type == TxType.DEPOSIT
+    assert tx.received_asset == "ETH"
+    assert tx.received_amount == Decimal("0.002512345678901234")
+    assert tx.timestamp.isoformat() == "2026-08-17T20:53:20+00:00"
+    assert tx.label == "internal_eth_in"
+    assert [t.label for t in txs if t.tx_hash == h_normal] == ["transfer_in"]

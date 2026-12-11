@@ -487,3 +487,108 @@ def test_unknown_selector_stays_lp_add():
     txs = src.fetch_all(record_gas=False)
     assert len(txs) == 2
     assert {t.label for t in txs} == {"lp_add"}
+
+
+# ── 内部明細だけの TxID（通常取引にも ERC-20 にも載らない受取）────────────
+#
+# 他人が実行したコントラクト呼び出し（例: WETH の unwrap → 送金）の中で ETH だけが
+# 届いた TxID は、txlist にも tokentx にも載らず txlistinternal にしか現れない。
+# 以前は日時を取る行が無いとして捨てていたため、受取が丸ごと欠けていた。
+
+ROUTER = "0xaabbccdd00000000000000000000000000000003"
+
+
+def _internal_rec(h, to, value, ts="1787000000", block="450000000", frm=ROUTER, is_error="0"):
+    return {
+        "hash": h, "blockNumber": block, "timeStamp": ts,
+        "from": frm, "to": to, "value": value,
+        "type": "call", "isError": is_error,
+    }
+
+
+def test_internal_only_tx_is_deposit_at_internal_time():
+    """内部明細だけの TxID は、その明細の日時でネイティブ通貨の受取として残る。"""
+    src = FakeEtherscan({
+        "txlist": [{  # 別の TxID の通常取引（同じ同期で一緒に返る）
+            "hash": "0x10", "timeStamp": "1786000000",
+            "from": OTHER, "to": WALLET, "value": "1000000000000000",
+            "gasUsed": "21000", "gasPrice": "100000000",
+            "isError": "0", "functionName": "", "methodId": "0x",
+        }],
+        "txlistinternal": [
+            # WETH → ルーター（自分宛てではない明細。txhash で引くと一緒に返る）
+            _internal_rec("0x11", ROUTER, "2600000000000000", frm=WETH),
+            # ルーター → 自分（これが受取）
+            _internal_rec("0x11", WALLET, "2512345678901234"),
+        ],
+    })
+    txs = src.fetch_all(record_gas=True)
+    got = [t for t in txs if t.tx_hash == "0x11"]
+    assert len(got) == 1
+    tx = got[0]
+    assert tx.type == TxType.DEPOSIT
+    assert tx.received_asset == "ETH"
+    assert tx.received_amount == Decimal("0.002512345678901234")
+    assert tx.sent_asset is None and tx.fee_amount is None  # 送信者ではないのでガス代も無い
+    assert tx.timestamp.isoformat() == "2026-08-17T20:53:20+00:00"  # 内部明細の日時
+    assert tx.label == "internal_eth_in"
+    # 別 TxID の通常取引は従来どおり
+    assert [t.type for t in txs if t.tx_hash == "0x10"] == [TxType.DEPOSIT]
+
+
+def test_internal_only_failed_call_is_not_recorded():
+    """失敗した内部呼び出しは ETH が動いていないので、内部明細だけでも記録しない。"""
+    src = FakeEtherscan({
+        "txlistinternal": [_internal_rec("0x12", WALLET, "2512345678901234", is_error="1")],
+    })
+    assert src.fetch_all(record_gas=True) == []
+
+
+def test_internal_only_dust_is_not_recorded():
+    """ダスト以下（0 を含む）の内部明細だけの TxID は従来どおり記録しない。"""
+    src = FakeEtherscan({
+        "txlistinternal": [
+            _internal_rec("0x13", WALLET, "0"),
+            _internal_rec("0x14", WALLET, "1000"),  # 1e-15 ETH
+        ],
+    })
+    assert src.fetch_all(record_gas=True) == []
+
+
+def test_internal_only_resync_keeps_one_row(tmp_path):
+    """同じ内部明細を 2 回同期しても台帳の受取は 1 件で、残高も 1 回分だけ増える。"""
+    from crypto_summary.core.ledger import Ledger
+
+    responses = {
+        "txlistinternal": [_internal_rec("0x15", WALLET, "2512345678901234")],
+    }
+    led = Ledger(tmp_path / "evm.db")
+    try:
+        for _ in range(2):
+            led.upsert_many(FakeEtherscan(responses).fetch_all(record_gas=True))
+        assert led.count("arb") == 1
+        assert led.balances("arb") == {"ETH": Decimal("0.002512345678901234")}
+    finally:
+        led.close()
+
+
+def test_request_range_reaches_current_arbitrum_blocks(monkeypatch):
+    """取得範囲の上限ブロックは Arbitrum One の現在の高さ（4 億超）より上にある。
+
+    以前は endblock=99,999,999 を渡しており、範囲としては 1 億ブロックで切れていた。
+    """
+    sent = []
+
+    def fake_get(url, params=None, timeout=None):
+        sent.append(dict(params))
+        return _FakeResponse({"status": "1", "message": "OK", "result": [
+            _internal_rec("0x16", WALLET, "2512345678901234", block="450000000"),
+        ]})
+
+    monkeypatch.setattr(_es.httpx, "get", fake_get)
+    monkeypatch.setattr(_es.time, "sleep", lambda *_: None)
+    src = EtherscanApiSource("arb", WALLET, "KEY", 42161)
+    recs = src._get("txlistinternal")
+    assert [r["blockNumber"] for r in recs] == ["450000000"]
+    assert sent[0]["startblock"] == 0
+    assert sent[0]["endblock"] > 450_000_000 * 10
