@@ -74,6 +74,18 @@ CREATE TABLE IF NOT EXISTS excluded_transactions (
     evidence    TEXT NOT NULL,
     tx          TEXT NOT NULL
 );
+-- AI エージェント（MCP）が台帳を変えた記録。いつ（at）・誰が（actor_id: "mcp:<トークン
+-- ID>"、actor: そのときのトークンの名前）・何を（action, tx_id）・どう変えたか
+-- （detail: JSON。変更前後の取引、外した理由、同期の結果など）を残す。
+CREATE TABLE IF NOT EXISTS change_log (
+    seq      INTEGER PRIMARY KEY AUTOINCREMENT,
+    at       TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    actor    TEXT NOT NULL,
+    action   TEXT NOT NULL,
+    tx_id    TEXT,
+    detail   TEXT NOT NULL
+);
 """
 
 # 後から足した列。既存の DB には CREATE TABLE IF NOT EXISTS では入らないので、
@@ -366,6 +378,40 @@ class Ledger:
             self._conn.rollback()
             raise
         return True
+
+    # ------------------------------------------------------------------
+    # 変更の記録（AI エージェントが MCP で台帳を変えたとき）
+    # ------------------------------------------------------------------
+
+    def record_change(
+        self, actor_id: str, actor: str, action: str, tx_id: str | None, detail: dict,
+    ) -> int:
+        """台帳を変えた記録を 1 件残し、その通し番号を返す。"""
+        cur = self._conn.execute(
+            "INSERT INTO change_log (at, actor_id, actor, action, tx_id, detail) "
+            "VALUES (?,?,?,?,?,?)",
+            (
+                datetime.now(timezone.utc).isoformat(), actor_id, actor, action, tx_id,
+                json.dumps(detail, ensure_ascii=False, default=str),
+            ),
+        )
+        self._conn.commit()
+        return int(cur.lastrowid)
+
+    def changes(self, limit: int = 50) -> list[dict]:
+        """変更の記録（新しい順）。各要素: seq, at, actor_id, actor, action, tx_id, detail（dict）。"""
+        rows = self._conn.execute(
+            "SELECT seq, at, actor_id, actor, action, tx_id, detail FROM change_log "
+            "ORDER BY seq DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [
+            {
+                "seq": seq, "at": at, "actor_id": actor_id, "actor": actor,
+                "action": action, "tx_id": tx_id, "detail": json.loads(detail),
+            }
+            for seq, at, actor_id, actor, action, tx_id, detail in rows
+        ]
 
     # ------------------------------------------------------------------
     # 期間洗い替え（外部ツールの再取得結果で一定期間を置き換える用途）

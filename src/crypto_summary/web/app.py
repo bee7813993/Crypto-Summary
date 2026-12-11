@@ -15,7 +15,7 @@ import secrets
 import tempfile
 import uuid
 from collections import Counter
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
 from pathlib import Path
@@ -1805,10 +1805,13 @@ def _sync_wallet(db_path: str, source_id: str, system_db: str | None = None) -> 
     }
 
 
-def _sync_all(db_path: str, system_db: str | None = None) -> dict:
+def _sync_all(
+    db_path: str, system_db: str | None = None, only: set[str] | None = None,
+) -> dict:
     """登録済みの全 API 口座・全ウォレットを順に同期する。
 
     1件の失敗で全体を止めず、各ソースの結果（成功/失敗）を集約して返す。
+    only を渡すと、そのソース ID だけを同期する（MCP から口座を指定したとき）。
     """
     store = SecretStore(db_path)
     results: list[dict] = []
@@ -1837,8 +1840,12 @@ def _sync_all(db_path: str, system_db: str | None = None) -> dict:
             })
 
     for acct in store.list_accounts():
+        if only is not None and acct["source_id"] not in only:
+            continue
         _run(acct["source_id"], "api", lambda sid: _sync_account_api(db_path, sid))
     for wallet in store.list_wallets():
+        if only is not None and wallet["source_id"] not in only:
+            continue
         _run(wallet["source_id"], "wallet",
              lambda sid: _sync_wallet(db_path, sid, system_db=system_db))
 
@@ -2547,13 +2554,11 @@ def create_app(
                     "inbox poller not started: %s", poller.reason)
         # MCP の受け口（/mcp）は SDK のセッションマネージャーが動いていないと
         # 要求を処理できない。/mcp はマウントではなくルートとして置くので、
-        # SDK 側の lifespan は走らない — ここで回す。
-        mcp_server = _inbox_state.get("mcp")
+        # SDK 側の lifespan は走らない — ここで回す（読み取り用と書き込み用の 2 つ）。
         try:
-            if mcp_server is not None:
-                async with mcp_server.session_manager.run():
-                    yield
-            else:
+            async with AsyncExitStack() as stack:
+                for mcp_server in _inbox_state.get("mcp") or ():
+                    await stack.enter_async_context(mcp_server.session_manager.run())
                 yield
         finally:
             if poller is not None:
@@ -3139,8 +3144,10 @@ def create_app(
         build_mcp = None
 
     if build_mcp is not None:
-        _mcp_server, _mcp_endpoint = build_mcp(store=_mcp_tokens, resolve_db=mcp_db_for)
-        _inbox_state["mcp"] = _mcp_server
+        _mcp_servers, _mcp_endpoint = build_mcp(
+            store=_mcp_tokens, resolve_db=mcp_db_for, system_db=system_store_path,
+        )
+        _inbox_state["mcp"] = _mcp_servers
         # マウントではなくルートとして置く（/mcp → /mcp/ のリダイレクトを出さない）。
         app.router.add_route(
             "/mcp", _mcp_endpoint, methods=["GET", "POST", "DELETE"], include_in_schema=False
@@ -3156,7 +3163,9 @@ def create_app(
         if build_mcp is None:
             raise HTTPException(status_code=503, detail="このサーバーでは MCP が無効です")
         try:
-            token, record = _mcp_tokens.issue(sub, str(body.get("label") or ""))
+            token, record = _mcp_tokens.issue(
+                sub, str(body.get("label") or ""), write=body.get("write") is True,
+            )
         except McpTokenError as e:
             raise HTTPException(status_code=422, detail=str(e))
         return {"token": token, "record": record}
@@ -3166,6 +3175,19 @@ def create_app(
         if not _mcp_tokens.revoke(sub, token_id):
             raise HTTPException(status_code=404, detail="そのトークンはありません")
         return {"ok": True}
+
+    @app.get("/api/mcp/changes")
+    def mcp_changes(
+        limit: int = Query(50, ge=1, le=500),
+        _owner: str = Depends(mcp_token_owner),
+        db: str = Depends(get_db_path),
+    ) -> dict:
+        """エージェントが MCP で台帳を変えた記録（新しい順）。ログインした本人だけが読める。"""
+        ledger = Ledger(db)
+        try:
+            return {"changes": ledger.changes(limit)}
+        finally:
+            ledger.close()
 
     @app.get("/api/portfolio-history")
     def portfolio_history(

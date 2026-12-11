@@ -13,6 +13,9 @@
     見ればよいかが分からないため。
   - 書き込みは一時ファイルからの置き換えで行い、途中で落ちても壊れたファイルを
     残さない。
+  - 台帳を変えてよいか（write）はトークンごとに発行時に決める。項目の無い記録
+    （書き込みに対応する前に発行したもの）は読み取り専用として扱う。あとから
+    権限を変える手段は作らない — 変えたければ失効させて発行し直す。
 """
 from __future__ import annotations
 
@@ -56,6 +59,7 @@ def _public(record: dict[str, Any]) -> dict[str, Any]:
         "id": record["id"],
         "label": record.get("label", ""),
         "hint": record.get("hint", ""),
+        "write": record.get("write") is True,
         "created_at": record.get("created_at"),
         "last_used_at": record.get("last_used_at"),
     }
@@ -111,8 +115,12 @@ class McpTokenStore:
 
     # -- 公開 API ----------------------------------------------------------
 
-    def issue(self, sub: str, label: str) -> tuple[str, dict[str, Any]]:
-        """新しいトークンを発行し、(平文のトークン, 公開してよい記録) を返す。"""
+    def issue(self, sub: str, label: str, *, write: bool = False) -> tuple[str, dict[str, Any]]:
+        """新しいトークンを発行し、(平文のトークン, 公開してよい記録) を返す。
+
+        write=True のトークンは、台帳を変えるツール（取引の追加・修正、集計から
+        外す、同期）も使える。
+        """
         label = (label or "").strip()
         if not label:
             raise McpTokenError("名前を入れてください（どのエージェント用か分かるように）")
@@ -133,6 +141,7 @@ class McpTokenStore:
                 # 一覧で見分けるための末尾 4 文字。ハッシュと違い総当たりの足しにはならない。
                 "hint": token[-4:],
                 "hash": _hash(token),
+                "write": bool(write),
                 "created_at": _now().isoformat(),
                 "last_used_at": None,
             }
@@ -161,6 +170,11 @@ class McpTokenStore:
 
     def verify(self, token: str) -> str | None:
         """トークンが有効ならその利用者（sub）を返す。無効なら None。"""
+        info = self.lookup(token)
+        return info["sub"] if info else None
+
+    def lookup(self, token: str) -> dict[str, Any] | None:
+        """トークンが有効なら {sub, id, label, write} を返す。無効なら None。"""
         if not token or not token.startswith(TOKEN_PREFIX):
             return None
         digest = _hash(token)
@@ -170,8 +184,16 @@ class McpTokenStore:
                            if secrets.compare_digest(str(r.get("hash", "")), digest)), None)
             if record is None:
                 return None
+            sub = str(record.get("sub", ""))
+            if not sub:
+                return None
             self._touch(data, record)
-            return str(record.get("sub", "")) or None
+            return {
+                "sub": sub,
+                "id": str(record.get("id", "")),
+                "label": str(record.get("label", "")),
+                "write": record.get("write") is True,
+            }
 
     def _touch(self, data: dict[str, Any], record: dict[str, Any]) -> None:
         """最終利用日時を更新する（間引いて書く。書けなくても認証は通す）。"""
