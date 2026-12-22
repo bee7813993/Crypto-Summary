@@ -3,9 +3,10 @@
 対象ファイル: PBRLending-History-Check が出力する
 ``outputs/pbrlending_crawled.latest.json``
 
-PBR Lending は当年分の公式取引履歴 CSV を提供しないため、当年のデータは
-ローカルのクローラーで取得する。その正規化 JSON を直接読み込み、
+ローカルのクローラーで取得した当年のデータ（正規化 JSON）を直接読み込み、
 入出金履歴 CSV (pbr_transfers) と同じ意味論・同じラベルで台帳へ展開する。
+当年分は公式の取引履歴 CSV (pbr_history) でも取り込める。両方に同じ出来事が
+あるときは公式 CSV を正とし、クロール側では記録しない。
 
 CSV ではなく JSON を読む理由:
   クローラーが出力する CSV(公式フォーマット互換)には日次利息が
@@ -50,6 +51,7 @@ from pathlib import Path
 from ...core.ledger import Ledger
 from ...core.models import CanonicalTx, TxType
 from ..base import CsvSourceAdapter
+from .pbr_history import HISTORY_ID_PREFIX, event_key, history_event_keys
 
 #: クローラーの出力ファイル名(いずれも outputs ディレクトリ直下)
 ARTIFACT_NAME = "pbrlending_crawled.latest.json"
@@ -824,7 +826,20 @@ def _reconcile(ledger: Ledger, snapshots: list[dict]) -> list[dict]:
     accrued_interest と比べて status に落とす。
     """
     # 表示設定（日次利息を残高に含めるか）に左右されないよう exclude_labels は使わない。
-    balances = ledger.balances(source=[SOURCE_ID, *LEGACY_SOURCES])
+    # 公式の取引履歴はクロールより後の日まで届きうるので、残高を記録した日
+    # （日本時間）の終わりまでの取引だけで比べる。
+    by_day: dict[object, dict[str, Decimal]] = {}
+
+    def book_balances(day) -> dict[str, Decimal]:
+        if day not in by_day:
+            try:
+                until = _utc_midnight(str(day)) + timedelta(hours=15, seconds=-1)
+            except ValueError:
+                until = None
+            by_day[day] = ledger.balances(
+                source=[SOURCE_ID, *LEGACY_SOURCES], until=until)
+        return by_day[day]
+
     rows: list[dict] = []
     for snap in snapshots or []:
         currency = str(snap.get("currency", "")).upper()
@@ -835,7 +850,7 @@ def _reconcile(ledger: Ledger, snapshots: list[dict]) -> list[dict]:
             accrued = Decimal(str(snap.get("accrued_interest") or "0"))
         except InvalidOperation:
             continue
-        book = balances.get(currency, _ZERO)
+        book = book_balances(snap.get("date")).get(currency, _ZERO)
         drift = site - book
         if abs(drift) <= RECON_TOLERANCE:
             state = "ok"
@@ -859,9 +874,9 @@ def _reconcile(ledger: Ledger, snapshots: list[dict]) -> list[dict]:
 def _delete_sources(window_end: datetime, today: _date | None = None) -> list[str]:
     """洗い替えで削除するソースを決める。
 
-    公式 CSV（source=pbr）を消してよいのは当年の窓だけ。当年は公式データが
-    存在しえず、そこにあるのは手作り CSV で取り込んだクロール期間のデータなので、
-    重複を避けるために掃除する。
+    source=pbr を消してよいのは当年の窓だけ。当年の旧形式データは手作り CSV で
+    取り込んだクロール期間のものなので、重複を避けるために掃除する。
+    当年の公式データ（取引履歴 pbr_history）は、呼び出し側が ID の接頭辞で守る。
 
     過去年の窓では公式データが正なので触れない。年次パージ→公式CSV取り込みの
     あとに古いクロール結果を同期しても、公式データを失わない。
@@ -950,8 +965,10 @@ def sync_pbr_crawl(
     ledger = Ledger(db_path)
     try:
         # 公式 CSV を直接取り込み済みの年は、ビューア側の同じデータを読まない。
-        official_years = frozenset(
-            ledger.years_with_source(list(LEGACY_SOURCES)))
+        # 取引履歴 (pbr_history) は新システムの期間しか持たないので、あってもその年が
+        # 揃ったことにはならない（年初の旧システム分はビューア側から読む必要がある）。
+        official_years = frozenset(ledger.years_with_source(
+            list(LEGACY_SOURCES), ignore_prefixes=(HISTORY_ID_PREFIX,)))
         viewer = PbrViewerStateSource(SOURCE_ID)
         viewer_txs = viewer.load_viewer_state(
             directory, crawl_window=crawl_window, skip_years=official_years)
@@ -974,6 +991,15 @@ def sync_pbr_crawl(
         for reason, count in viewer.skip_reasons.items():
             skip_reasons[reason] = skip_reasons.get(reason, 0) + count
 
+        # 公式の取引履歴 CSV で取り込み済みの出来事は、そちらを正とする。
+        # 期間は上で決めてあるので、すべて取り込み済みでも古いクロール分は消える。
+        covered = history_event_keys(ledger, (*LEGACY_SOURCES, SOURCE_ID))
+        superseded = {t.id for t in txs if event_key(t) in covered}
+        if superseded:
+            txs = [t for t in txs if t.id not in superseded]
+            viewer_txs = [t for t in viewer_txs if t.id not in superseded]
+            skip_reasons["official_history_exists"] = len(superseded)
+
         result: dict = {
             "ok": True,
             "dry_run": dry_run,
@@ -990,7 +1016,7 @@ def sync_pbr_crawl(
                 crawl_window[0].isoformat() if crawl_window else None),
             "parsed": len(txs),
             "parsed_viewer": len(viewer_txs),
-            "skipped": adapter.skipped + viewer.skipped,
+            "skipped": adapter.skipped + viewer.skipped + len(superseded),
             "skip_reasons": skip_reasons,
             "crawl_warnings": status["crawl_warnings"],
             "sync_warnings": sync_warnings,
@@ -999,6 +1025,7 @@ def sync_pbr_crawl(
         # 自前のデータ (pbr_crawl) は取り込む全期間を洗い替える。
         # 公式 CSV 由来 (pbr) はクロールがカバーする期間だけに限る。
         # ビューア由来の期間まで消すと、直接取り込んだ過年度データを失う。
+        # 公式の取引履歴 (HISTORY_ID_PREFIX) はどのソースにあっても消さない。
         delete_specs: list[tuple[list[str], datetime, datetime]] = [
             ([SOURCE_ID], start, end_exclusive)
         ]
@@ -1011,7 +1038,7 @@ def sync_pbr_crawl(
         counts: dict[str, int] = {}
         for sources, spec_start, spec_end in delete_specs:
             for src, n in ledger.count_in_window(
-                sources, spec_start, spec_end
+                sources, spec_start, spec_end, keep_prefixes=(HISTORY_ID_PREFIX,),
             ).items():
                 counts[src] = counts.get(src, 0) + n
 
@@ -1029,6 +1056,7 @@ def sync_pbr_crawl(
             exchange=SOURCE_ID,
             filename=ARTIFACT_NAME,
             prune_batch_source=SOURCE_ID,
+            keep_prefixes=(HISTORY_ID_PREFIX,),
         )
         cursor = ledger.get_cursor(SOURCE_ID)
         if cursor is None or last_row > cursor:

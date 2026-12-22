@@ -299,7 +299,7 @@ var TRANSLATIONS = {
 
     // PBR Lending クローラー連携
     "pbr.title": "PBR Lending クローラー同期",
-    "pbr.hint": "ローカルのクローラーが取得した当年データを取り込みます。対象期間を毎回まるごと入れ替えるため、何度実行しても重複しません。",
+    "pbr.hint": "ローカルのクローラーが取得した当年データを取り込みます。対象期間を毎回まるごと入れ替えるため、何度実行しても重複しません。PBR Lending の取引履歴 CSV で取り込み済みの分は、そちらを優先します。",
     "btn.pbrSync": "⟳ クロール結果を同期",
     "pbr.force": "クロールが未完了でも同期する",
     "pbr.lastCrawl": "最終クロール: {when}（{state}）",
@@ -438,7 +438,7 @@ var TRANSLATIONS = {
     "pbr.batchDeleteWarnUnknown": "PBR のデータです。クローラー同期では復元できない期間が含まれている可能性があります。先に同期を実行してから判断してください。",
     "status.importDone": "インポート完了: {parsed} 件解析 / {imported} 件新規追加（ソース: {source}）",
     "status.importSkipped": "（{skipped} 件は記録対象外としてスキップ）",
-    "status.importReplaced": "（SUMM の取引レポートが覆う期間の既存の取引 {replaced} 件を置き換え）",
+    "status.importReplaced": "（同じ取引を表す既存の {replaced} 件を置き換え）",
     "status.importFail": "インポートに失敗しました: {error}",
     "status.noFile": "CSVファイルを選択してください",
     "status.apiRequired": "ソースID・APIキー・APIシークレットは必須です",
@@ -836,7 +836,7 @@ var TRANSLATIONS = {
 
     // PBR Lending crawler integration
     "pbr.title": "PBR Lending crawler sync",
-    "pbr.hint": "Imports this year's data collected by the local crawler. The covered period is replaced in full every time, so repeat runs never duplicate rows.",
+    "pbr.hint": "Imports this year's data collected by the local crawler. The covered period is replaced in full every time, so repeat runs never duplicate rows. Anything already imported from PBR Lending's official history CSV takes precedence.",
     "btn.pbrSync": "⟳ Sync crawl results",
     "pbr.force": "Sync even if the crawl did not finish",
     "pbr.lastCrawl": "Last crawl: {when} ({state})",
@@ -975,7 +975,7 @@ var TRANSLATIONS = {
     "pbr.batchDeleteWarnUnknown": "This is PBR data. It may cover a period the crawler sync cannot restore. Run a sync first, then decide.",
     "status.importDone": "Import complete: {parsed} parsed / {imported} new (source: {source})",
     "status.importSkipped": "({skipped} rows skipped as non-recordable)",
-    "status.importReplaced": "({replaced} existing transactions in the SUMM report's period were replaced)",
+    "status.importReplaced": "({replaced} existing transactions covering the same activity were replaced)",
     "status.importFail": "Import failed: {error}",
     "status.noFile": "Please select a CSV file",
     "status.apiRequired": "Source ID, API key, and API secret are required",

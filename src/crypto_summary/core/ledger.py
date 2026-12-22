@@ -443,12 +443,12 @@ class Ledger:
 
     def count_in_window(
         self, sources: list[str], start: datetime, end_exclusive: datetime,
-        *, keep_manual: bool = True,
+        *, keep_manual: bool = True, keep_prefixes: tuple[str, ...] = (),
     ) -> dict[str, int]:
         """指定期間・指定ソースの件数をソース別に返す（0 件のソースは含まない）。"""
         if not sources:
             return {}
-        clause, params = self._window_clause(sources, keep_manual)
+        clause, params = self._window_clause(sources, keep_manual, keep_prefixes)
         rows = self._conn.execute(
             f"SELECT source, COUNT(*) FROM transactions WHERE {clause} "
             f"GROUP BY source",
@@ -473,19 +473,26 @@ class Ledger:
             return None
         return datetime.fromisoformat(lo), datetime.fromisoformat(hi)
 
-    def years_with_source(self, sources: list[str]) -> set[int]:
+    def years_with_source(
+        self, sources: list[str], *, ignore_prefixes: tuple[str, ...] = (),
+    ) -> set[int]:
         """指定ソースの取引が存在する年の集合を返す。
 
         「この年はすでに取り込み済みか」を判定して、別経路からの二重取り込みを
-        避けるために使う。
+        避けるために使う。ignore_prefixes に挙げた接頭辞で始まる id の取引は、
+        あってもその年を取り込み済みとはみなさない（年の一部しか持たないデータ用）。
         """
         if not sources:
             return set()
-        placeholders = ",".join("?" for _ in sources)
+        clause = f"source IN ({','.join('?' for _ in sources)})"
+        params = list(sources)
+        for prefix in ignore_prefixes:
+            clause += " AND id NOT LIKE ?"
+            params.append(prefix + "%")
         rows = self._conn.execute(
             f"SELECT DISTINCT substr(timestamp, 1, 4) FROM transactions "
-            f"WHERE source IN ({placeholders})",
-            list(sources),
+            f"WHERE {clause}",
+            params,
         ).fetchall()
         years: set[int] = set()
         for (year,) in rows:
@@ -531,6 +538,7 @@ class Ledger:
         filename: str | None,
         prune_batch_source: str | None = None,
         keep_manual: bool = True,
+        keep_prefixes: tuple[str, ...] = (),
     ) -> dict[str, int]:
         """期間削除 → 再投入を単一トランザクションで行う。
 
@@ -542,6 +550,7 @@ class Ledger:
         upsert() はトランザクションごとに commit するため、ここでは同じ SQL を
         インラインで使う。途中で失敗した場合は削除も含めて全て巻き戻す。
         集計から外した取引（excluded_transactions）は upsert() と同じく入れない。
+        keep_prefixes に挙げた接頭辞で始まる id の取引は期間内でも消さない。
         """
         excluded = self.excluded_ids()
         if excluded:
@@ -551,7 +560,8 @@ class Ledger:
             for sources, start, end_exclusive in delete_specs:
                 deleted += self.delete_by_source_window(
                     sources, start, end_exclusive,
-                    keep_manual=keep_manual, commit=False,
+                    keep_manual=keep_manual, keep_prefixes=keep_prefixes,
+                    commit=False,
                 )
             if prune_batch_source:
                 # 洗い替えで無効になった過去バッチを消す（毎回1件に保つ）。

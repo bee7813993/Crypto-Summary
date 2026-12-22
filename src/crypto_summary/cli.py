@@ -87,12 +87,13 @@ def import_cmd(ctx: click.Context, filepath: Path, exchange: str, source_id: str
         return
 
     # 台帳の既存の取引と突き合わせる（SUMM のレポートがある期間の行を飛ばす、
-    # Bybit の入出金をまとめる、SUMM が覆う期間の既存の取引を置き換える、など）
+    # Bybit の入出金をまとめる、SUMM が覆う期間や PBR の公式履歴と重なる既存の
+    # 取引を置き換える、など）
     txs = source.reconcile(txs, ledger)
     if source.replaced:
         console.print(
-            f"[yellow]{source.replaced} 件の既存の取引を置き換えました"
-            f"（SUMM の取引レポートが覆う期間）[/yellow]")
+            f"[yellow]同じ取引を表す既存の {source.replaced} 件を"
+            f"置き換えました[/yellow]")
     if not txs:
         ledger.close()
         console.print("[yellow]No transactions to import.[/yellow]")
@@ -1329,7 +1330,7 @@ def sources() -> None:
         "bybit":                "Bybit（資金調達アカウント履歴・UTA 取引ログ・入出金履歴を自動判定）",
         "summ":                 "SUMM の取引レポート（--source-id の口座の分。その期間は SUMM を正とする）",
         "bitlend":              "BitLending 貸出履歴",
-        "pbr":                  "PBR Lending（日次レポート・入出金履歴を自動判定）",
+        "pbr":                  "PBR Lending（取引履歴・日次レポート・入出金履歴を自動判定）",
         "pbr_lending":          "PBR Lending 貸出日次レポート",
         "pbr_transfers":        "PBR Lending 入出金履歴",
         "pbr_crawl":            "PBR Lending クローラー正規化JSON（取り込みは sync-pbr を使う）",

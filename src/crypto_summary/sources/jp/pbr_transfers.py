@@ -39,9 +39,14 @@ import io
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ...core.models import CanonicalTx, TxType
 from ..base import CsvSourceAdapter, read_csv_text
+from .pbr_history import skip_covered_by_history
+
+if TYPE_CHECKING:
+    from ...core.ledger import Ledger
 
 _DATE_FMT = "%Y-%m-%d"
 
@@ -96,6 +101,10 @@ class PbrTransfersCsvSource(CsvSourceAdapter):
             seen_ids.add(tx.id)
             txs.append(tx)
         return txs
+
+    def reconcile(self, txs: list[CanonicalTx], ledger: Ledger) -> list[CanonicalTx]:
+        # 公式の取引履歴 (pbr_history) で取り込み済みの出来事は、そちらを正とする
+        return skip_covered_by_history(self, super().reconcile(txs, ledger), ledger)
 
     def _parse_row(
         self, fields: list[str], headers: list[str]

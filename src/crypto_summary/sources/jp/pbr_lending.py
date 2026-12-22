@@ -30,6 +30,7 @@
 注意: 2026-03-03 以降の日次レポートは取り込まないこと。
   「返還受取利息（利確数量）」は入出金履歴の「返還利息」と同一イベントだが
   raw_key が異なるため ID による重複排除が効かず、利息が二重計上になる。
+  新システムの期間は公式の取引履歴 (pbr_history) を使う。
 
 pbr_lending ソース単体の残高は「受け取った利息の累計」であって預入資産ではない。
 保有残高を得るには入出金履歴も取り込むこと。
@@ -41,9 +42,14 @@ import io
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ...core.models import CanonicalTx, TxType
 from ..base import CsvSourceAdapter, read_csv_text
+from .pbr_history import skip_covered_by_history
+
+if TYPE_CHECKING:
+    from ...core.ledger import Ledger
 
 _DATE_FMT = "%Y-%m-%d"
 
@@ -79,6 +85,10 @@ class PbrLendingCsvSource(CsvSourceAdapter):
         for i, row in enumerate(reader):
             txs.extend(self._parse_row(row, i))
         return txs
+
+    def reconcile(self, txs: list[CanonicalTx], ledger: Ledger) -> list[CanonicalTx]:
+        # 公式の取引履歴 (pbr_history) で取り込み済みの出来事は、そちらを正とする
+        return skip_covered_by_history(self, super().reconcile(txs, ledger), ledger)
 
     def _parse_row(self, row: dict[str, str], idx: int) -> list[CanonicalTx]:
         # このレポートは全日付・全通貨の行を持ち、大半は利確が無い（予定利息のみ）。
