@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS inbox_files (
 );
 -- 集計から外した取引（取引所が却下した出金など）。transactions からは消し、
 -- 元の行（tx: transactions の列を JSON で）と、外した理由・照合に使った原本の
--- 情報（evidence: JSON）をここに残す。ここにある id は upsert / replace_windows
+-- 情報（evidence: JSON）をここに残す。ここにある id は upsert
 -- で台帳に戻らない。
 CREATE TABLE IF NOT EXISTS excluded_transactions (
     id          TEXT PRIMARY KEY,
@@ -135,6 +135,13 @@ class Ledger:
             cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
                 self._conn.execute(sql)
+        # 廃止した PBR Lending クローラー連携の、フォルダの取り込み状況。もう見に行かない
+        # ので記録だけ消す（取引と取り込み履歴は残す）。台帳は読むたびに開かれるので、
+        # 書き込みロックを取らないよう、あるときだけ消す。
+        retired = [r[0] for r in self._conn.execute(
+            "SELECT path FROM inbox_files WHERE exchange='pbr_crawl'")]
+        for path in retired:
+            self._conn.execute("DELETE FROM inbox_files WHERE path=?", (path,))
 
     # ------------------------------------------------------------------
     # Write
@@ -252,7 +259,7 @@ class Ledger:
         transactions から行を消すので、残高・資産推移・エクスポートなど台帳を読む
         すべての集計から外れる。元の行は外した理由・照合に使った原本の情報
         （evidence）と一緒に excluded_transactions に移す。以後、同じ id の取引は
-        upsert / replace_windows で台帳に戻らない。restore_excluded() で戻せる。
+        upsert で台帳に戻らない。restore_excluded() で戻せる。
         """
         row = self._conn.execute(
             "SELECT * FROM transactions WHERE id=?", (tx_id,)
@@ -294,7 +301,7 @@ class Ledger:
           記録として残す）
         - "already": 既に外してあるので何もしない（理由・照合の情報も書き換えない）
 
-        どの場合も、以後同じ id の取引は upsert / replace_windows で台帳に戻らない。
+        どの場合も、以後同じ id の取引は upsert で台帳に戻らない。
         取り込み時点で集計に入れないと分かっている取引（別のアドレスが負担した
         ガス代など）を、照合できる形で残すのに使う。
         """
@@ -441,21 +448,6 @@ class Ledger:
         clause += " AND timestamp >= ? AND timestamp < ?"
         return clause, params
 
-    def count_in_window(
-        self, sources: list[str], start: datetime, end_exclusive: datetime,
-        *, keep_manual: bool = True,
-    ) -> dict[str, int]:
-        """指定期間・指定ソースの件数をソース別に返す（0 件のソースは含まない）。"""
-        if not sources:
-            return {}
-        clause, params = self._window_clause(sources, keep_manual)
-        rows = self._conn.execute(
-            f"SELECT source, COUNT(*) FROM transactions WHERE {clause} "
-            f"GROUP BY source",
-            params + [start.isoformat(), end_exclusive.isoformat()],
-        ).fetchall()
-        return {src: cnt for src, cnt in rows}
-
     def id_prefix_time_range(
         self, source: str, prefix: str
     ) -> tuple[datetime, datetime] | None:
@@ -473,32 +465,9 @@ class Ledger:
             return None
         return datetime.fromisoformat(lo), datetime.fromisoformat(hi)
 
-    def years_with_source(self, sources: list[str]) -> set[int]:
-        """指定ソースの取引が存在する年の集合を返す。
-
-        「この年はすでに取り込み済みか」を判定して、別経路からの二重取り込みを
-        避けるために使う。
-        """
-        if not sources:
-            return set()
-        placeholders = ",".join("?" for _ in sources)
-        rows = self._conn.execute(
-            f"SELECT DISTINCT substr(timestamp, 1, 4) FROM transactions "
-            f"WHERE source IN ({placeholders})",
-            list(sources),
-        ).fetchall()
-        years: set[int] = set()
-        for (year,) in rows:
-            try:
-                years.add(int(year))
-            except (TypeError, ValueError):
-                continue
-        return years
-
     def delete_by_source_window(
         self, sources: list[str], start: datetime, end_exclusive: datetime,
         *, keep_manual: bool = True, keep_prefixes: tuple[str, ...] = (),
-        commit: bool = True,
     ) -> int:
         """指定期間 [start, end_exclusive) の取引を削除する。削除件数を返す。
 
@@ -516,104 +485,8 @@ class Ledger:
         cur = self._conn.execute(
             f"DELETE FROM transactions WHERE {clause}", params
         )
-        if commit:
-            self._conn.commit()
+        self._conn.commit()
         return cur.rowcount
-
-    def replace_windows(
-        self,
-        delete_specs: list[tuple[list[str], datetime, datetime]],
-        txs: list[CanonicalTx],
-        *,
-        batch_id: str,
-        source: str,
-        exchange: str,
-        filename: str | None,
-        prune_batch_source: str | None = None,
-        keep_manual: bool = True,
-    ) -> dict[str, int]:
-        """期間削除 → 再投入を単一トランザクションで行う。
-
-        delete_specs は (ソース一覧, 開始, 終了[排他]) の並び。ソースごとに
-        削除範囲を変えられる（自前のデータは全期間、他ソースは一部だけ、など）。
-
-        戻り値: {"deleted": 削除件数, "inserted": 新規追加件数, "parsed": 投入件数}
-
-        upsert() はトランザクションごとに commit するため、ここでは同じ SQL を
-        インラインで使う。途中で失敗した場合は削除も含めて全て巻き戻す。
-        集計から外した取引（excluded_transactions）は upsert() と同じく入れない。
-        """
-        excluded = self.excluded_ids()
-        if excluded:
-            txs = [t for t in txs if t.id not in excluded]
-        try:
-            deleted = 0
-            for sources, start, end_exclusive in delete_specs:
-                deleted += self.delete_by_source_window(
-                    sources, start, end_exclusive,
-                    keep_manual=keep_manual, commit=False,
-                )
-            if prune_batch_source:
-                # 洗い替えで無効になった過去バッチを消す（毎回1件に保つ）。
-                self._conn.execute(
-                    "DELETE FROM batch_txs WHERE batch_id IN "
-                    "(SELECT id FROM import_batches WHERE source=?)",
-                    (prune_batch_source,),
-                )
-                self._conn.execute(
-                    "DELETE FROM import_batches WHERE source=?",
-                    (prune_batch_source,),
-                )
-            before = self.count(source)
-            now = datetime.utcnow().isoformat()
-            self._conn.executemany(
-                """
-                INSERT INTO transactions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET
-                    timestamp       = excluded.timestamp,
-                    type            = excluded.type,
-                    received_asset  = excluded.received_asset,
-                    received_amount = excluded.received_amount,
-                    sent_asset      = excluded.sent_asset,
-                    sent_amount     = excluded.sent_amount,
-                    fee_asset       = excluded.fee_asset,
-                    fee_amount      = excluded.fee_amount,
-                    label           = excluded.label,
-                    tx_hash         = excluded.tx_hash,
-                    raw             = excluded.raw
-                """,
-                [
-                    (
-                        tx.id, tx.source, tx.timestamp.isoformat(), tx.type.value,
-                        tx.received_asset,
-                        str(tx.received_amount) if tx.received_amount is not None else None,
-                        tx.sent_asset,
-                        str(tx.sent_amount) if tx.sent_amount is not None else None,
-                        tx.fee_asset,
-                        str(tx.fee_amount) if tx.fee_amount is not None else None,
-                        tx.label, tx.tx_hash,
-                        json.dumps(tx.raw, default=str),
-                        now,
-                    )
-                    for tx in txs
-                ],
-            )
-            inserted = self.count(source) - before
-            self._conn.execute(
-                "INSERT INTO import_batches "
-                "(id, source, exchange, filename, imported_at, tx_count, origin) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (batch_id, source, exchange, filename, now, len(txs), "sync"),
-            )
-            self._conn.executemany(
-                "INSERT OR IGNORE INTO batch_txs VALUES (?,?)",
-                [(batch_id, tx.id) for tx in txs],
-            )
-            self._conn.commit()
-        except Exception:
-            self._conn.rollback()
-            raise
-        return {"deleted": deleted, "inserted": inserted, "parsed": len(txs)}
 
     def mark_exported(self, tx_ids: list[str], sink: str) -> None:
         now = datetime.utcnow().isoformat()

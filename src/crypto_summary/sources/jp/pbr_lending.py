@@ -8,31 +8,23 @@
   運営からの付与数量（利確数量）, 総貸出元本残高, 総受取数量,
   ご参考レート, 備考
 
-このアダプタは *利確した利息だけ* を記録する。元本（預入・引き出し）は
-入出金履歴 (pbr_transfers) が全期間を通じて唯一の情報源。
+旧システム（～2026-03-02）の公式エクスポート。記録するのは次の 2 つ:
 
-税務上の取り扱い:
-  - 「予定利息」列は日次発生額（未受取）→ スキップ
-  - 「利確数量」列が >0 の行のみ REWARD として記録（実際の受取）
+  利確した利息: 「利確数量」列が >0 の行を REWARD にする（実際の受取）。
+                「予定利息」列は未受取なので記録しない。移行の時点で未受取だった分は、
+                新システムの取引履歴 (pbr_history) の「システム移行」の行から入る。
+  貸出数量    : 旧システムの入金。DEPOSIT にする。手作りの CSV などに
+                同じ入金があれば、こちらに置き換える (pbr_events)。
 
-貸出数量・返還数量を記録しない理由（どの日付でも記録しない）:
-  旧システム（～2026-03-02）:
-    入金＝即座に貸出開始だったため、貸出数量は入出金履歴の「入庫」と同一イベント。
-  新システム（2026-03-03～）:
-    貸出数量/返還数量は「貸出準備ウォレット ⇔ 貸出」の内部移動にすぎず、
+記録しないもの:
+  - 新システム（2026-03-03～）の貸出数量。貸出準備ウォレットからの内部移動で、
     PBR 全体の保有残高は変わらない。
-  いずれの場合も記録すると入出金履歴と二重計上になる。
+  - 返還数量・手数料。返還数量が利息や手数料を含むかを確かめられる実例が無いので、
+    出金は推測せず入出金履歴に任せる。旧システムの行は old_system_return として
+    件数を出す。
 
-  なお旧システムでも「入庫したがその日は貸し出されなかった」ケースが実在し
-  （2025-12-30 の入庫は 2026-01-03 まで貸出にならなかった）、貸出数量を
-  預入の代用にすると資産が丸ごと欠落する。日付で切り替える方式が破綻する理由。
-
-注意: 2026-03-03 以降の日次レポートは取り込まないこと。
-  「返還受取利息（利確数量）」は入出金履歴の「返還利息」と同一イベントだが
-  raw_key が異なるため ID による重複排除が効かず、利息が二重計上になる。
-
-pbr_lending ソース単体の残高は「受け取った利息の累計」であって預入資産ではない。
-保有残高を得るには入出金履歴も取り込むこと。
+新システムの期間を含むレポートを取り込んでも、毎日の利息を持つ経路（取引履歴・
+入出金履歴）があればそちらを使うので、利息は二重にならない。
 """
 from __future__ import annotations
 
@@ -41,9 +33,14 @@ import io
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ...core.models import CanonicalTx, TxType
 from ..base import CsvSourceAdapter, read_csv_text
+from .pbr_events import LENDING_DEPOSIT_ID_PREFIX, is_old_system, reconcile_daily_report
+
+if TYPE_CHECKING:
+    from ...core.ledger import Ledger
 
 _DATE_FMT = "%Y-%m-%d"
 
@@ -80,6 +77,9 @@ class PbrLendingCsvSource(CsvSourceAdapter):
             txs.extend(self._parse_row(row, i))
         return txs
 
+    def reconcile(self, txs: list[CanonicalTx], ledger: Ledger) -> list[CanonicalTx]:
+        return reconcile_daily_report(self, super().reconcile(txs, ledger), ledger)
+
     def _parse_row(self, row: dict[str, str], idx: int) -> list[CanonicalTx]:
         # このレポートは全日付・全通貨の行を持ち、大半は利確が無い（予定利息のみ）。
         # 構造上の埋め草なので skip カウンタには計上しない。
@@ -88,7 +88,27 @@ class PbrLendingCsvSource(CsvSourceAdapter):
         ts    = datetime.strptime(row["日付"].strip(), _DATE_FMT).replace(tzinfo=timezone.utc)
         asset = row["通貨種別"].strip().upper()
 
-        # --- 確定利息（利確）→ REWARD のみ記録 ---
+        # --- 旧システムの貸出数量＝入金 ---
+        if is_old_system(ts.date()):
+            lent = _d(row.get("貸出数量") or "")
+            if lent > _ZERO:
+                results.append(CanonicalTx(
+                    # 金額は ID に含めない。書き出し直しで訂正されたら上書きする。
+                    id=LENDING_DEPOSIT_ID_PREFIX + CanonicalTx.make_id(
+                        self.source_id, f"{ts.date().isoformat()}|貸出数量|{asset}"),
+                    source=self.source_id,
+                    timestamp=ts,
+                    type=TxType.DEPOSIT,
+                    received_asset=asset,
+                    received_amount=lent,
+                    label="pbr_deposit",
+                    raw=dict(row),
+                ))
+            if any(_d(row.get(col) or "") > _ZERO
+                   for col in ("返還数量", "手数料（送金・解約）")):
+                self._skip("old_system_return")
+
+        # --- 確定利息（利確）→ REWARD ---
         confirmed_cols = [
             ("返還受取利息（利確数量）",           "return_interest"),
             ("プレミアム移行受取利息（利確数量）",  "premium_migration_interest"),

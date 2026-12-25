@@ -309,15 +309,6 @@ _W_START = datetime(2026, 3, 3, tzinfo=timezone.utc)
 _W_END = datetime(2026, 3, 6, tzinfo=timezone.utc)
 
 
-def test_count_in_window_by_source(ledger):
-    ledger.upsert(_dated_tx(3))                        # 窓内
-    ledger.upsert(_dated_tx(4))                        # 窓内
-    ledger.upsert(_dated_tx(4, source="pbr_crawl"))    # 窓内 別ソース
-    ledger.upsert(_dated_tx(9))                        # 窓外
-    counts = ledger.count_in_window(["pbr", "pbr_crawl"], _W_START, _W_END)
-    assert counts == {"pbr": 2, "pbr_crawl": 1}
-
-
 def test_window_boundaries_are_start_inclusive_end_exclusive(ledger):
     ledger.upsert(_dated_tx(2))   # 窓の直前
     ledger.upsert(_dated_tx(3))   # start ちょうど → 対象
@@ -358,119 +349,6 @@ def test_delete_by_source_window_keeps_manual_rows(ledger):
     assert deleted == 1
     assert [t.id for t in ledger.all()] == ["manual:abc123"]
 
-
-def test_replace_windows_swaps_rows(ledger):
-    ledger.upsert(_dated_tx(1))                       # 窓外: 残る
-    ledger.upsert(_dated_tx(4))                       # 窓内 レガシー: 消える
-    fresh = [_dated_tx(4, source="pbr_crawl"), _dated_tx(5, source="pbr_crawl")]
-
-    stats = ledger.replace_windows(
-        [(["pbr", "pbr_crawl"], _W_START, _W_END)], fresh,
-        batch_id="b1", source="pbr_crawl", exchange="pbr_crawl",
-        filename="crawl.json", prune_batch_source="pbr_crawl",
-    )
-
-    assert stats == {"deleted": 1, "inserted": 2, "parsed": 2}
-    assert ledger.count("pbr") == 1
-    assert ledger.count("pbr_crawl") == 2
-    batches = ledger.list_import_batches()
-    assert [b["id"] for b in batches] == ["b1"]
-    assert batches[0]["existing_count"] == 2
-
-
-def test_replace_windows_uses_different_range_per_source(ledger):
-    """ソースごとに削除範囲を変えられる（自前は広く、他ソースは狭く）。"""
-    ledger.upsert(_dated_tx(1, source="pbr_crawl"))   # 広い窓の中: 消える
-    ledger.upsert(_dated_tx(1))                        # 狭い窓の外: 残る
-    ledger.upsert(_dated_tx(4))                        # 狭い窓の中: 消える
-    fresh = [_dated_tx(4, source="pbr_crawl")]
-
-    stats = ledger.replace_windows(
-        [
-            (["pbr_crawl"], datetime(2026, 3, 1, tzinfo=timezone.utc), _W_END),
-            (["pbr"], _W_START, _W_END),
-        ],
-        fresh,
-        batch_id="b1", source="pbr_crawl", exchange="pbr_crawl",
-        filename="crawl.json", prune_batch_source="pbr_crawl",
-    )
-
-    assert stats["deleted"] == 2
-    assert [t.timestamp.day for t in ledger.all(source="pbr")] == [1]
-    assert [t.timestamp.day for t in ledger.all(source="pbr_crawl")] == [4]
-
-
-def test_replace_windows_is_idempotent(ledger):
-    fresh = [_dated_tx(4, source="pbr_crawl"), _dated_tx(5, source="pbr_crawl")]
-    spec = [(["pbr_crawl"], _W_START, _W_END)]
-    ledger.replace_windows(
-        spec, fresh, batch_id="b1", source="pbr_crawl", exchange="pbr_crawl",
-        filename="crawl.json", prune_batch_source="pbr_crawl",
-    )
-    stats = ledger.replace_windows(
-        spec, fresh, batch_id="b2", source="pbr_crawl", exchange="pbr_crawl",
-        filename="crawl.json", prune_batch_source="pbr_crawl",
-    )
-    assert stats["deleted"] == 2
-    assert stats["inserted"] == 2
-    assert ledger.count("pbr_crawl") == 2
-    # 古いバッチは prune され常に 1 件
-    assert [b["id"] for b in ledger.list_import_batches()] == ["b2"]
-
-
-def test_replace_windows_updates_label_on_conflict(ledger):
-    """窓外に同じ id の行が残っていても、再投入で label / tx_hash は上書きされる。"""
-    old = _dated_tx(1, source="pbr_crawl").model_copy(update={"label": "lp_add"})
-    ledger.upsert(old)                                # 窓外: 消えずに衝突する
-    fresh = [old.model_copy(update={"label": "bridge_out", "tx_hash": "0xabc"})]
-
-    stats = ledger.replace_windows(
-        [(["pbr_crawl"], _W_START, _W_END)], fresh,
-        batch_id="b1", source="pbr_crawl", exchange="pbr_crawl",
-        filename="crawl.json",
-    )
-
-    assert stats == {"deleted": 0, "inserted": 0, "parsed": 1}
-    row = ledger.all(source="pbr_crawl")[0]
-    assert row.label == "bridge_out"
-    assert row.tx_hash == "0xabc"
-
-
-def test_replace_windows_updates_timestamp_on_conflict(ledger):
-    """窓外に同じ id の行が残っていても、再投入で timestamp は上書きされる。"""
-    old = _dated_tx(1, source="pbr_crawl")
-    ledger.upsert(old)                                # 窓外: 消えずに衝突する
-    fresh = [old.model_copy(update={"timestamp": old.timestamp.replace(hour=1)})]
-
-    stats = ledger.replace_windows(
-        [(["pbr_crawl"], _W_START, _W_END)], fresh,
-        batch_id="b1", source="pbr_crawl", exchange="pbr_crawl",
-        filename="crawl.json",
-    )
-
-    assert stats == {"deleted": 0, "inserted": 0, "parsed": 1}
-    assert ledger.all(source="pbr_crawl")[0].timestamp == fresh[0].timestamp
-
-
-def test_replace_windows_rolls_back_on_failure(ledger):
-    ledger.upsert(_dated_tx(4))
-    ledger.record_import_batch("dup", "pbr", "pbr", "x.csv", [])
-    fresh = [_dated_tx(4, source="pbr_crawl")]
-
-    with pytest.raises(Exception):
-        # batch_id が既存と衝突して INSERT に失敗する
-        ledger.replace_windows(
-            [(["pbr", "pbr_crawl"], _W_START, _W_END)], fresh,
-            batch_id="dup", source="pbr_crawl", exchange="pbr_crawl",
-            filename="crawl.json",
-        )
-
-    # 削除も投入も巻き戻っている
-    assert ledger.count("pbr") == 1
-    assert ledger.count("pbr_crawl") == 0
-
-
-# --- 集計から外す（照合記録つき） -------------------------------------------
 
 def _withdraw_with_fee(source: str = "nexo_auto") -> CanonicalTx:
     """以前のバージョンが Nexo の却下された出金を取り込んでいた形。"""
@@ -527,7 +405,7 @@ def test_exclude_unknown_transaction_returns_none(ledger):
 
 
 def test_excluded_transaction_is_not_resurrected(ledger):
-    """同じ取引を取り込み直しても（upsert / upsert_many / replace_windows）戻らない。"""
+    """同じ取引を取り込み直しても（upsert / upsert_many）戻らない。"""
     ledger.upsert(_usdt_deposit())
     tx = _withdraw_with_fee()
     ledger.upsert(tx)
@@ -535,13 +413,6 @@ def test_excluded_transaction_is_not_resurrected(ledger):
 
     assert ledger.upsert(tx) is False
     assert ledger.upsert_many([tx, _usdt_deposit()]) == 1   # 入金だけ書く
-    stats = ledger.replace_windows(
-        [(["nexo_auto"], datetime(2026, 10, 26, tzinfo=timezone.utc),
-          datetime(2026, 10, 27, tzinfo=timezone.utc))],
-        [tx],
-        batch_id="b1", source="nexo_auto", exchange="nexo_auto", filename=None,
-    )
-    assert stats["inserted"] == 0
     assert ledger.get(tx.id) is None
     assert ledger.balances()["USDT"] == Decimal("10000")
 

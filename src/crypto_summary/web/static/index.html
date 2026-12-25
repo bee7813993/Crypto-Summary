@@ -725,7 +725,6 @@
         <section class="card import-section hidden" id="inbox-section">
           <h2 data-i18n="inbox.title">📥 取り込みフォルダ</h2>
           <p class="card-hint" data-i18n="inbox.hint">取引所のフォルダに取引履歴ファイルを置くと、自動で台帳へ取り込みます。同じファイルを置き直しても二重にならず、内容が変わっていれば入れ直します。消したファイルのデータは残ります。</p>
-          <div id="inbox-main">
 
           <div class="import-note" style="margin-bottom:12px">
             <div id="inbox-root-line"></div>
@@ -741,8 +740,7 @@
               <div class="settings-hint" style="margin-top:6px">
                 <span data-i18n="inbox.how1">取引所ごとのフォルダ（下の名前）を作り、その中にエクスポートした CSV / JSON を置きます。</span><br>
                 <span data-i18n="inbox.how2">同じ取引所の別口座は、さらに 1 段下にフォルダを切ります（例: bybit/sub1/）。その名前がソース ID になります。</span><br>
-                <span data-i18n="inbox.how3">置いてから 30 秒ほど待ってから取り込みます（同期ツールが書き終わるのを待つため）。</span><br>
-                <span data-i18n="inbox.how4">PBR Lending クローラーの出力は、従来どおり下の「PBR Lending クローラー同期」で取り込みます。</span>
+                <span data-i18n="inbox.how3">置いてから 30 秒ほど待ってから取り込みます（同期ツールが書き終わるのを待つため）。</span>
               </div>
               <div id="inbox-exchange-list" class="settings-hint" style="margin-top:6px"></div>
             </details>
@@ -779,79 +777,6 @@
             <button id="inbox-sync-btn" class="settings-save-btn" data-i18n="btn.inboxSync">⟳ 今すぐ確認</button>
           </div>
           <div id="inbox-sync-result" class="settings-result hidden"></div>
-          </div>
-
-          <!-- PBR Lending クローラー同期（フォルダ単位の取引所パネル） -->
-        <div id="pbr-sync-section" class="import-note hidden" style="margin-top:14px">
-          <h3 style="margin:0 0 6px;font-size:14px" data-i18n="pbr.title">PBR Lending クローラー同期</h3>
-          <p class="card-hint" data-i18n="pbr.hint">ローカルのクローラーが取得した当年データを取り込みます。対象期間を毎回まるごと入れ替えるため、何度実行しても重複しません。</p>
-
-          <div id="pbr-sync-status" class="settings-hint"></div>
-          <p id="pbr-viewer-row" class="settings-hint hidden" style="margin:6px 0">
-            <span data-i18n="pbr.viewerLinkLabel">クロールの実行と公式 CSV の手動インポートはクローラー画面で行います:</span>
-            <a id="pbr-viewer-link" href="#" target="_blank" rel="noopener" data-i18n="pbr.viewerOpen">クローラー画面を開く ↗</a>
-          </p>
-
-          <details id="pbr-source-details" class="hidden" style="margin:12px 0">
-            <summary style="cursor:pointer;font-size:13px;color:#8b949e" data-i18n="pbr.sourceTitle">取り込み元ファイル</summary>
-            <p class="settings-hint" id="pbr-source-dir" style="margin:8px 0 4px"></p>
-            <div class="table-wrap">
-              <table id="pbr-source-table">
-                <thead>
-                  <tr>
-                    <th data-i18n="pbr.thFile">ファイル</th>
-                    <th data-i18n="pbr.thRole">役割</th>
-                    <th data-i18n="pbr.thArrived">最終更新</th>
-                    <th class="num" data-i18n="pbr.thSize">サイズ</th>
-                  </tr>
-                </thead>
-                <tbody></tbody>
-              </table>
-            </div>
-            <p class="settings-hint" data-i18n="pbr.sourceHint">ファイル同期でこのディレクトリへ運ぶ運用の場合、ここで到着を確認できます。クロール結果が無くても、手動インポート分だけで取り込めます。</p>
-          </details>
-
-          <details id="pbr-st-details" class="hidden" style="margin:12px 0">
-            <summary style="cursor:pointer;font-size:13px;color:#8b949e" data-i18n="st.title">ファイル同期の相手を登録（Syncthing）</summary>
-            <div id="pbr-st-body" style="margin-top:8px"></div>
-            <div id="pbr-st-result" class="settings-result hidden"></div>
-          </details>
-
-          <div class="settings-actions">
-            <button id="pbr-sync-btn" class="settings-save-btn" data-i18n="btn.pbrSync">⟳ クロール結果を同期</button>
-            <label class="settings-label" style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-left:12px">
-              <input id="pbr-sync-force" type="checkbox" />
-              <span data-i18n="pbr.force">クロールが未完了でも同期する</span>
-            </label>
-          </div>
-          <div id="pbr-sync-result" class="settings-result hidden"></div>
-
-          <div class="table-wrap hidden" id="pbr-recon-wrap">
-            <table id="pbr-recon-table">
-              <thead>
-                <tr>
-                  <th data-i18n="pbr.thCurrency">資産</th>
-                  <th class="num" data-i18n="pbr.thLedger">台帳残高</th>
-                  <th class="num" data-i18n="pbr.thSnapshot">サイト実残高</th>
-                  <th class="num" data-i18n="pbr.thDrift">差分</th>
-                  <th class="num" data-i18n="pbr.thAccrued">未収利息（参考）</th>
-                  <th data-i18n="pbr.thStatus">状態</th>
-                </tr>
-              </thead>
-              <tbody></tbody>
-            </table>
-            <p class="settings-hint" data-i18n="pbr.reconHint">差分は「契約内で発生済みだが、まだ付与されていない利息」で説明できることが多い。未収利息を超える差分は要確認。</p>
-          </div>
-
-          <div class="settings-row" style="margin-top:16px;border-top:1px solid #30363d;padding-top:16px">
-            <label class="settings-label" data-i18n="pbr.purgeLabel">年次パージ（公式CSVへ移行する年）</label>
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <input id="pbr-purge-year" class="settings-input" type="number" min="2000" max="2100" style="max-width:120px" />
-              <button id="pbr-purge-btn" class="action-btn" data-i18n="btn.pbrPurge">この年の同期データを削除</button>
-            </div>
-            <p class="settings-hint" data-i18n="pbr.purgeHint">年が明けて公式の年間履歴CSVが公開されたら、その年のクロール由来データを削除してから公式CSVを取り込んでください。公式CSV由来のデータには触れません。</p>
-          </div>
-        </div>
         </section>
 
         <!-- 既存口座の操作 -->
@@ -914,13 +839,6 @@
               <span data-i18n="prefs.dailyInterest">日次利息を残高・エクスポートに含める</span>
             </label>
             <p class="settings-hint" data-i18n="prefs.dailyInterestHint">PBR Lending の新システムは利息を日ごとに付与します。オフにすると取引履歴には残りますが、残高と税務エクスポートから除外されます。</p>
-          </div>
-          <div class="settings-row hidden" id="prefs-pbr-sync-row">
-            <label class="settings-label" style="display:flex;align-items:center;gap:8px;cursor:pointer">
-              <input id="prefs-pbr-sync" type="checkbox" />
-              <span data-i18n="prefs.pbrSync">PBR Lending クローラー連携を使う</span>
-            </label>
-            <p class="settings-hint" data-i18n="prefs.pbrSyncHint">オンにすると、サーバー共通の PBR_CRAWL_DIR のクロール結果を自分の台帳に取り込み、取り込みフォルダのカードに PBR パネルが出ます。オフにしても取り込み済みのデータは残ります。</p>
           </div>
           <p class="settings-hint hidden" id="prefs-empty" data-i18n="prefs.none">切り替えられる設定はありません。</p>
           <div id="prefs-result" class="settings-result hidden"></div>

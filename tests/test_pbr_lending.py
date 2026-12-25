@@ -1,8 +1,9 @@
 """PbrLendingCsvSource のテスト
 
 重点検証:
-- 貸出数量/返還数量は *どの日付でも* 計上しないこと。元本は入出金履歴
-  (pbr_transfers) が唯一の情報源であり、ここで計上すると二重計上になる。
+- 旧システム（〜2026-03-02）の貸出数量は入金として読むこと。入金の記録が別に
+  あるときに落とす処理は test_pbr_events.py で確かめる
+- 新システムの貸出数量は内部移動なので計上しないこと。返還数量はどちらでも計上しない
 - 予定利息(未受取)はスキップし、利確数量のみ REWARD として計上すること
 - cp932 / UTF-8(BOM) いずれのエンコーディングでも読めること
 """
@@ -45,15 +46,21 @@ def test_wrong_format_transfers_rejected(tmp_path):
         PbrLendingCsvSource("pbr_lending").load(p)
 
 
-def test_lending_qty_not_recorded(tmp_path):
-    """貸出数量は記録しない。元本は入出金履歴が唯一の情報源。
-
-    旧システムでは貸出数量＝入出金履歴の「入庫」と同一イベントであり、
-    新システムでは貸出準備ウォレットとの内部移動にすぎない。
-    """
+@pytest.mark.parametrize("day", ["2025-09-30", "2026-03-02"])
+def test_old_system_lending_is_deposit(tmp_path, day):
+    """旧システムでは入金＝貸出開始なので、貸出数量を入金として読む。"""
     txs = _load(tmp_path,
-        "2025-09-30,BTC,0.1000000000,0,0,0,0,0,0,0,0,0,0,0,0,16877648.58,")
-    assert txs == []
+        f"{day},BTC,0.1000000000,0,0,0,0,0,0,0,0,0,0,0,0,16877648.58,")
+    assert [(t.type, t.received_asset, t.received_amount, t.label) for t in txs] == [
+        (TxType.DEPOSIT, "BTC", Decimal("0.1"), "pbr_deposit")]
+
+
+def test_corrected_lending_amount_keeps_id(tmp_path):
+    """書き出し直しで金額が変わっても ID は同じ（別の入金として増えない）。"""
+    first, second = (_load(tmp_path,
+        f"2025-09-30,BTC,{qty},0,0,0,0,0,0,0,0,0,0,0,0,16877648.58,")[0]
+        for qty in ("0.1", "0.2"))
+    assert first.id == second.id
 
 
 def test_planned_interest_skipped(tmp_path):
@@ -75,11 +82,13 @@ def test_realized_interest_is_reward(tmp_path):
     assert tx.label == "premium_migration_interest"
 
 
-def test_return_qty_not_recorded(tmp_path):
-    """返還数量も記録しない（貸出数量と同じ理由）。"""
-    txs = _load(tmp_path,
-        "2026-01-15,BTC,0,0,0,0.1018889500,0,0,0,0,0,0,0,0,0,14000000,")
+def test_old_system_return_is_reported_not_recorded(tmp_path):
+    """返還数量は出金と推測しないが、黙って落とさず件数を出す。"""
+    src = PbrLendingCsvSource("pbr_lending")
+    txs = src.load(_write_csv(tmp_path,
+        "2026-01-15,BTC,0,0,0,0.1018889500,0,0,0,0,0,0,0,0,0,14000000,"))
     assert txs == []
+    assert src.skip_reasons == {"old_system_return": 1}
 
 
 @pytest.mark.parametrize("encoding", ["cp932", "utf-8-sig", "utf-8"])
@@ -95,15 +104,11 @@ def test_reads_multiple_encodings(tmp_path, encoding):
     assert txs[0].received_amount == Decimal("0.0009590000")
 
 
-# ---- 貸出数量/返還数量は日付によらず計上しない ----
+# ---- 新システムの貸出・返還は内部移動 ----
 
-@pytest.mark.parametrize("day", ["2025-09-30", "2026-03-02", "2026-03-31"])
-def test_lending_qty_never_recorded(tmp_path, day):
-    """旧システム・境界日・新システムのいずれでも貸出数量は計上しない。
-
-    以前は 2026-03-03 を境に扱いを変えていたが、旧システムにも
-    「入庫したがその日は貸し出されなかった」ケースがあり破綻した。
-    """
+@pytest.mark.parametrize("day", ["2026-03-03", "2026-03-31"])
+def test_new_system_lending_qty_not_recorded(tmp_path, day):
+    """新システムの貸出は貸出準備ウォレットからの内部移動で、入金ではない。"""
     txs = _load(tmp_path,
         f"{day},BTC,0.1000000000,0,0,0,0,0,0,0,0,0,0,0,0,16877648.58,")
     assert txs == []
@@ -126,11 +131,8 @@ def test_new_system_reward_still_recorded(tmp_path):
     assert txs[0].label == "premium_migration_interest"
 
 
-def test_balance_interest_only(tmp_path):
-    """このアダプタ単体の残高は「受け取った利息の累計」になる。
-
-    元本 0.1 BTC は入出金履歴側で計上されるため、ここには含まれない。
-    """
+def test_balance_matches_reported_principal(tmp_path):
+    """レポート単体の残高が、総貸出元本残高（元本 + 利確した利息）と一致する。"""
     txs = _load(tmp_path,
         "2025-09-30,BTC,0.1000000000,0,0,0,0,0,0,0,0,0,0,0,0,16877648.58,",
         "2025-11-04,BTC,0,0.0000274,0.0009590000,0,0,0,0.004,0.0009590000,0,0,0,0.1,0.0009590000,15597040.51,",
@@ -141,7 +143,7 @@ def test_balance_interest_only(tmp_path):
             balance += tx.received_amount
         if tx.sent_amount:
             balance -= tx.sent_amount
-    assert balance == Decimal("0.0018889500")
+    assert balance == Decimal("0.1018889500")
 
 
 def test_no_skip_counting(tmp_path):

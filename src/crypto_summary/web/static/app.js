@@ -2164,7 +2164,6 @@ let _accountClearTarget = null; // string (表示名)      — 口座全消去
 let _apiDeleteSourceId = null; // string               — API口座登録削除
 let _walletDeleteSourceId = null; // string            — ウォレット登録削除
 let _inboxForgetPath = null;      // string            — 取り込みフォルダのファイル由来データ削除
-let _pbrPurgeYear = null;      // number               — PBRクローラー同期の年次パージ
 
 function _clearDialogState() {
   _inboxForgetPath = null;
@@ -2173,7 +2172,6 @@ function _clearDialogState() {
   _accountClearTarget = null;
   _apiDeleteSourceId = null;
   _walletDeleteSourceId = null;
-  _pbrPurgeYear = null;
 }
 
 // タイトル・本文をセットしてダイアログを表示する（用途に応じてタイトルを変える）。
@@ -2190,28 +2188,10 @@ function showDeleteDialog(txId, desc, onSuccess) {
     t("status.txDelConfirmBody", { desc }));
 }
 
-function showBatchDeleteDialog(batchId, desc, batch = null) {
+function showBatchDeleteDialog(batchId, desc) {
   _clearDialogState();
   _batchDeleteId = batchId;
-  let msg = t("status.csvDelConfirmBody", { desc });
-  const warning = _batchDeleteWarning(batch);
-  if (warning) msg += "\n\n⚠ " + warning;
-  _openDeleteDialog(t("status.csvDelConfirmTitle"), msg);
-}
-
-// PBR のバッチには、クローラー同期では戻せない期間の取引が含まれることがある。
-// 削除すると資産が丸ごと欠けるため、消える前に知らせる。
-function _batchDeleteWarning(batch) {
-  if (!batch || !_pbrStatus || !_pbrStatus.configured) return null;
-  if (!String(batch.source || "").startsWith("pbr")) return null;
-  if (!batch.first_ts || !batch.existing_count) return null;
-
-  // 同期が取り込む期間の開始日。未同期ならカバー範囲が分からないので、
-  // PBR のバッチ削除は一律に注意喚起する。
-  const coverFrom = ((_pbrStatus.last_sync || {}).window || {}).start;
-  if (!coverFrom) return t("pbr.batchDeleteWarnUnknown");
-  if (batch.first_ts >= coverFrom) return null;
-  return t("pbr.batchDeleteWarn", { from: coverFrom.slice(0, 10) });
+  _openDeleteDialog(t("status.csvDelConfirmTitle"), t("status.csvDelConfirmBody", { desc }));
 }
 
 document.getElementById("delete-confirm").addEventListener("click", async () => {
@@ -2220,38 +2200,6 @@ document.getElementById("delete-confirm").addEventListener("click", async () => 
   // 取り込みフォルダのファイル由来データの削除
   if (_inboxForgetPath) {
     await _confirmInboxForget();
-    return;
-  }
-
-  // PBRクローラー同期データの年次パージ
-  if (_pbrPurgeYear) {
-    const year = _pbrPurgeYear;
-    _clearDialogState();
-    const result = document.getElementById("pbr-sync-result");
-    try {
-      const resp = await fetch(apiUrl("/api/sync/pbr/purge"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ year }),
-      });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        throw new Error(err.detail || `HTTP ${resp.status}`);
-      }
-      const d = await resp.json();
-      result.className = "settings-result ok";
-      result.textContent = t("pbr.purgeDone", { year, count: d.deleted });
-      result.classList.remove("hidden");
-      // 自動同期がすぐ復元しないよう、この runId は試行済みのままにする
-      loadImportAccountsTable();
-      loadImportBatches();
-      _txAccountsLoaded = false;
-      loadPbrSyncStatus();
-    } catch (e) {
-      result.className = "settings-result err";
-      result.textContent = t("pbr.purgeFail", { error: e.message });
-      result.classList.remove("hidden");
-    }
     return;
   }
 
@@ -2387,155 +2335,23 @@ async function loadImportPage() {
   loadImportBatches();
   loadApiAccountsTable();
   loadWalletsTable();
-  loadPbrSyncStatus();
   loadInboxStatus({ autoSync: true });
-}
-
-// ---- PBR Lending クローラー連携 -------------------------------------------
-//
-// クローラー（PBRLending-History-Check）は別アプリで、手動ログインを挟んで
-// 実行する。こちらは出力ファイルを読むだけなので、起動時に新しいクロール結果
-// （runId の変化）を見つけたら自動で取り込む。取り込みは対象期間の洗い替えで
-// 冪等なため、二重に走っても壊れない。
-
-let _pbrStatus = null;           // 直近に取得した /api/sync/pbr/status
-let _pbrSyncing = false;
-
-// 状態を取得し、ナビ（クローラータブ）と同期カードの表示を更新する。
-async function loadPbrSyncStatus() {
-  try {
-    _pbrStatus = await fetchJSON("/api/sync/pbr/status");
-  } catch (e) {
-    _pbrStatus = null;
-  }
-  _renderPbrViewerLink();
-  _renderPbrSyncCard();
-  _renderPrefsVisibility();
-  loadSyncthing();
-  return _pbrStatus;
-}
-
-// クローラー画面（PBR_VIEWER_URL）へのリンク。クロールの実行と公式 CSV の
-// 手動インポートは別アプリの画面で行うので、PBR パネルから新しいタブで開く。
-// URL が無い構成（クラウドなど。クロールは手元の役目）では行ごと出さない。
-function _renderPbrViewerLink() {
-  const row = document.getElementById("pbr-viewer-row");
-  const link = document.getElementById("pbr-viewer-link");
-  if (!row || !link) return;
-  const show = !!(_pbrStatus && _pbrStatus.configured && _pbrStatus.viewer_url);
-  row.classList.toggle("hidden", !show);
-  if (show) link.href = _pbrStatus.viewer_url;
-}
-
-// クロール日時と最終同期を 1 行ずつ表示する。
-function _renderPbrSyncCard() {
-  const section = document.getElementById("pbr-sync-section");
-  if (!section) return;
-  _syncInboxSectionVisibility();
-  if (!_pbrStatus || !_pbrStatus.configured) {
-    section.classList.add("hidden");
-    return;
-  }
-  section.classList.remove("hidden");
-
-  const crawl = _pbrStatus.crawl || {};
-  const lastSync = _pbrStatus.last_sync;
-  const lines = [];
-
-  if (crawl.artifact_found) {
-    lines.push(escapeHtml(t("pbr.lastCrawl", {
-      when: _fmtDateTime(crawl.finished_at) || "-",
-      state: crawl.healthy ? t("pbr.crawlDone") : (crawl.phase || "?"),
-    })));
-  } else if ((crawl.viewer_files || []).length) {
-    // クロール結果は無いが、手動インポートした分だけは取り込める。
-    lines.push(escapeHtml(t("pbr.viewerOnly")));
-  } else {
-    lines.push(`<span class="status-warn">${escapeHtml(t("pbr.noArtifact"))}</span>`);
-  }
-  lines.push(escapeHtml(lastSync
-    ? t("pbr.lastSync", { when: _fmtDateTime(lastSync.synced_at) || "-", count: lastSync.parsed })
-    : t("pbr.neverSynced")));
-
-  if (_pbrStatus.up_to_date) {
-    lines.push(`<span class="status-ok">${escapeHtml(t("pbr.statusUpToDate"))}</span>`);
-  } else if (crawl.settling) {
-    lines.push(`<span class="status-ok">${escapeHtml(t("pbr.statusSettling"))}</span>`);
-  } else if (_pbrStatus.blocked) {
-    lines.push(`<span class="status-warn">${escapeHtml(t("pbr.statusUnhealthy"))}</span>`);
-  } else if (_pbrStatus.has_data) {
-    lines.push(`<span class="status-ok">${escapeHtml(t("pbr.statusBehind"))}</span>`);
-  }
-  (crawl.warnings || []).forEach((w) => {
-    lines.push(`<span class="status-warn">⚠ ${escapeHtml(w)}</span>`);
-  });
-  if (!_pbrStatus.viewer_url) {
-    // ビューアの URL が無い構成（クラウドなど）。クロールは手元で行い、
-    // 結果はファイル同期で届く、という前提を明示する。
-    lines.push(escapeHtml(t("pbr.viewerNotLinked")));
-  }
-
-  document.getElementById("pbr-sync-status").innerHTML = lines.join("<br>");
-
-  const yearInput = document.getElementById("pbr-purge-year");
-  if (yearInput && !yearInput.value && crawl.end_date) {
-    yearInput.value = crawl.end_date.slice(0, 4);
-  }
-  if (lastSync && lastSync.reconciliation) _renderPbrRecon(lastSync.reconciliation);
-  _renderPbrSourceFiles();
-}
-
-const _PBR_ROLE_KEY = { crawl: "pbr.roleCrawl", marker: "pbr.roleMarker", viewer: "pbr.roleViewer" };
-
-// 取り込み元ファイルの到着状況。ファイル同期で運ぶ運用のとき、
-// 何が届いていて何が来ていないかをここで確かめられる。
-function _renderPbrSourceFiles() {
-  const box = document.getElementById("pbr-source-details");
-  const tbody = document.querySelector("#pbr-source-table tbody");
-  if (!box || !tbody) return;
-  const crawl = (_pbrStatus || {}).crawl;
-  if (!crawl || !crawl.files) {
-    box.classList.add("hidden");
-    return;
-  }
-  document.getElementById("pbr-source-dir").textContent =
-    t("pbr.sourceDir", { dir: crawl.crawl_dir || "-" });
-  tbody.innerHTML = crawl.files.map((f) => `
-    <tr>
-      <td><code style="font-size:12px">${escapeHtml(f.name)}</code></td>
-      <td>${escapeHtml(t(_PBR_ROLE_KEY[f.role] || f.role))}</td>
-      <td class="${f.found ? "" : "status-warn"}">${
-        f.found ? escapeHtml(_fmtDateTime(f.mtime) || "-") : escapeHtml(t("pbr.notArrived"))
-      }</td>
-      <td class="num">${f.found ? _fmtBytes(f.size) : "-"}</td>
-    </tr>`).join("");
-  box.classList.remove("hidden");
-}
-
-function _fmtBytes(n) {
-  if (n == null) return "-";
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
 // ---- ファイル同期の相手登録（Syncthing） --------------------------------
 //
 // Syncthing は双方が相手を登録しないと繋がらない。片側で相手の ID を入れると
 // もう片側に「承認待ち」として現れるので、そこを 1 クリックで済ませる。
-// フォルダのパス・種別・除外設定はサーバー側が知っているので自動で入る。
-//
-// 同じパネルを PBR クローラー連携（受信先 PBR_CRAWL_DIR）と取り込みフォルダ
-// （受信先 IMPORT_DIR）の 2 箇所で使うので、要素 ID の接頭辞と API を ctx で渡す。
+// フォルダのパス・種別はサーバー側が知っているので自動で入る。
 
-function _makeStCtx(prefix, api, peerName, visible) {
-  return { prefix, api, peerName, visible, status: null, pollTimer: null,
-           query: () => "" };
-}
-const _stPbr = _makeStCtx("pbr-st", "/api/sync/pbr/syncthing", "PBRLending-History-Check",
-  () => !!window._isAdmin && !!(_pbrStatus || {}).configured);
-const _stInbox = _makeStCtx("inbox-st", "/api/inbox/syncthing", "inbox-sender",
-  () => !!window._isAdmin && !!(_inboxStatus || {}).configured);
+const _stInbox = {
+  prefix: "inbox-st",            // 要素 ID の接頭辞
+  api: "/api/inbox/syncthing",
+  peerName: "inbox-sender",
+  visible: () => !!window._isAdmin && !!(_inboxStatus || {}).configured,
+  status: null,
+  pollTimer: null,
+};
 
 // 承認待ちは相手が登録した瞬間に現れる。こちらは待つ側なので、欄を開いて
 // いる間だけ定期的に取り直す（閉じているときに叩き続けても無駄なため）。
@@ -2559,18 +2375,16 @@ function _stopSyncthingPolling(ctx) {
   ctx.pollTimer = null;
 }
 
-[_stPbr, _stInbox].forEach((ctx) => {
-  document.getElementById(`${ctx.prefix}-details`)?.addEventListener("toggle", (ev) => {
-    if (ev.currentTarget.open) {
-      loadSyncthing(ctx);
-      _startSyncthingPolling(ctx);
-    } else {
-      _stopSyncthingPolling(ctx);
-    }
-  });
+document.getElementById(`${_stInbox.prefix}-details`)?.addEventListener("toggle", (ev) => {
+  if (ev.currentTarget.open) {
+    loadSyncthing(_stInbox);
+    _startSyncthingPolling(_stInbox);
+  } else {
+    _stopSyncthingPolling(_stInbox);
+  }
 });
 
-async function loadSyncthing(ctx = _stPbr) {
+async function loadSyncthing(ctx) {
   const box = document.getElementById(`${ctx.prefix}-details`);
   if (!box) return;
   // 管理者以外・連携が無効なときは出さない
@@ -2579,7 +2393,7 @@ async function loadSyncthing(ctx = _stPbr) {
     return;
   }
   try {
-    ctx.status = await fetchJSON(ctx.api + ctx.query());
+    ctx.status = await fetchJSON(ctx.api);
   } catch (e) {
     ctx.status = null;
   }
@@ -2780,9 +2594,8 @@ async function loadInboxStatus({ autoSync = false } = {}) {
   _renderInbox();
   loadSyncthing(_stInbox);
   // ポーラが無い構成（INBOX_POLL_SECONDS=0）の保険: 起動時に 1 回だけ走査する。
-  // 従来の PBR 連携だけの構成（IMPORT_DIR 無し）でも同じ。
   const st = _inboxStatus;
-  if (autoSync && !_inboxAutoSynced && st && (st.configured || st.legacy_configured)
+  if (autoSync && !_inboxAutoSynced && st && st.configured
       && st.poller && !st.poller.active) {
     _inboxAutoSynced = true;
     const c = st.counts || {};
@@ -2801,23 +2614,13 @@ async function loadInboxStatus({ autoSync = false } = {}) {
   return _inboxStatus;
 }
 
-// 取り込みフォルダのカードは、入口（IMPORT_DIR）か従来の PBR 連携のどちらかが
-// 設定されていれば出す。入口固有の部分（パス・一覧・今すぐ確認）は入口があるときだけ。
-function _syncInboxSectionVisibility() {
-  const section = document.getElementById("inbox-section");
-  const main = document.getElementById("inbox-main");
-  if (!section || !main) return false;
-  const st = _inboxStatus;
-  const inboxOn = !!(st && st.configured);
-  const pbrOn = !!(_pbrStatus && _pbrStatus.configured) || !!(st && st.legacy_configured);
-  section.classList.toggle("hidden", !(inboxOn || pbrOn));
-  main.classList.toggle("hidden", !inboxOn);
-  return inboxOn;
-}
-
+// 取り込みフォルダのカードは、入口（IMPORT_DIR）が設定されているときだけ出す。
 function _renderInbox() {
   const st = _inboxStatus;
-  if (!_syncInboxSectionVisibility()) return;
+  const section = document.getElementById("inbox-section");
+  if (!section) return;
+  section.classList.toggle("hidden", !(st && st.configured));
+  if (!st || !st.configured) return;
 
   // 入口のパスと（マルチユーザーなら）入口名
   const rootLine = document.getElementById("inbox-root-line");
@@ -2831,15 +2634,12 @@ function _renderInbox() {
     if (document.activeElement !== input) input.value = st.inbox_name || "";
   }
 
-  // 使えるフォルダ名（ファイル単位）と、フォルダ単位の取引所
+  // 使えるフォルダ名
   const labels = st.exchange_labels || {};
   const codes = (keys) => (keys || []).map((k) =>
     `<code title="${escapeHtml(labels[k] || k)}">${escapeHtml(k)}</code>`).join(" ");
   document.getElementById("inbox-exchange-list").innerHTML =
-    `<strong>${escapeHtml(t("inbox.exchanges"))}</strong> ${codes(st.exchanges)}` +
-    ((st.folder_exchanges || []).length
-      ? `<br><strong>${escapeHtml(t("inbox.folderExchanges"))}</strong> ${codes(st.folder_exchanges)}`
-      : "");
+    `<strong>${escapeHtml(t("inbox.exchanges"))}</strong> ${codes(st.exchanges)}`;
 
   // ポーラと件数
   const lines = [];
@@ -2881,29 +2681,21 @@ function _renderInbox() {
     const cls = _INBOX_STATUS_CLASS[f.status] || "";
     const stLabel = t("inbox.st." + f.status) === "inbox.st." + f.status ? f.status : t("inbox.st." + f.status);
     const changed = f.changed ? ` <span class="muted">(${escapeHtml(t("inbox.changed"))})</span>` : "";
-    const isFolder = f.kind === "folder";
-    // フォルダ単位（PBR クローラー）は、入口の外の従来設定なら由来のディレクトリも見せる
-    const origin = isFolder && f.legacy
-      ? `<div class="muted" style="font-size:11px">${escapeHtml(t("inbox.legacyFrom", { label: f.legacy_label || "", dir: f.directory || "" }))}</div>`
-      : "";
     const msg = f.message ? `<div class="muted" style="font-size:11px">${escapeHtml(f.message)}</div>` : "";
     const canRetry = ["error", "deleted", "new", "imported", "empty"].includes(f.status);
-    const canForce = isFolder && f.status === "blocked";
     const canForget = !!f.batch_id && f.status !== "deleted";
     tr.innerHTML = `
       <td style="white-space:nowrap"><span class="${cls}">${escapeHtml(stLabel)}</span>${changed}</td>
-      <td><code style="font-family:monospace;font-size:12px" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</code>${origin}${msg}</td>
+      <td><code style="font-family:monospace;font-size:12px" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</code>${msg}</td>
       <td>${escapeHtml((st.exchange_labels || {})[f.exchange] || f.exchange)}</td>
       <td><code style="font-family:monospace">${escapeHtml(f.source)}</code></td>
       <td class="num">${f.tx_count == null ? "-" : f.tx_count}</td>
       <td style="white-space:nowrap;font-size:12px">${escapeHtml(_fmtDateTime(f.imported_at) || "-")}</td>
       <td style="white-space:nowrap;display:flex;gap:6px;align-items:center">
         ${canRetry ? `<button class="tx-link-btn btn-inbox-retry">${t("btn.inboxRetry")}</button>` : ""}
-        ${canForce ? `<button class="tx-link-btn btn-inbox-force" style="border-color:#5a4a2a">${t("btn.inboxForce")}</button>` : ""}
         ${canForget ? `<button class="tx-link-btn btn-inbox-forget" style="border-color:#5a2a2a">${t("btn.inboxForget")}</button>` : ""}
       </td>`;
     tr.querySelector(".btn-inbox-retry")?.addEventListener("click", () => retryInboxFile(f.path));
-    tr.querySelector(".btn-inbox-force")?.addEventListener("click", () => retryInboxFile(f.path, { force: true }));
     tr.querySelector(".btn-inbox-forget")?.addEventListener("click", () => {
       _clearDialogState();
       _inboxForgetPath = f.path;
@@ -2943,7 +2735,6 @@ async function runInboxSync({ auto = false } = {}) {
       loadImportAccountsTable();
       loadImportBatches();
       _txAccountsLoaded = false;
-      loadPbrSyncStatus();
     }
     await loadInboxStatus();
     return d;
@@ -2956,11 +2747,11 @@ async function runInboxSync({ auto = false } = {}) {
   }
 }
 
-async function retryInboxFile(path, { force = false } = {}) {
+async function retryInboxFile(path) {
   try {
     const resp = await fetch(apiUrl("/api/inbox/files/retry"), {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path, force }),
+      body: JSON.stringify({ path }),
     });
     const d = await resp.json();
     if (!resp.ok) throw new Error(d.detail || `HTTP ${resp.status}`);
@@ -2969,7 +2760,6 @@ async function retryInboxFile(path, { force = false } = {}) {
       loadImportAccountsTable();
       loadImportBatches();
       _txAccountsLoaded = false;
-      loadPbrSyncStatus();
     } else {
       _inboxResult("err", escapeHtml(t("status.inboxRetryFail", { path, error: d.error || "" })));
     }
@@ -3025,82 +2815,6 @@ function _fmtDateTime(iso) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-const _PBR_RECON_CLASS = { ok: "status-ok", accrued_pending: "", warn: "status-warn" };
-
-function _renderPbrRecon(rows) {
-  const wrap = document.getElementById("pbr-recon-wrap");
-  const tbody = document.querySelector("#pbr-recon-table tbody");
-  if (!wrap || !tbody) return;
-  if (!rows || rows.length === 0) {
-    wrap.classList.add("hidden");
-    return;
-  }
-  tbody.innerHTML = rows.map((r) => `
-    <tr>
-      <td>${escapeHtml(r.currency)}</td>
-      <td class="num">${escapeHtml(r.ledger)}</td>
-      <td class="num">${escapeHtml(r.snapshot)}</td>
-      <td class="num">${escapeHtml(r.drift)}</td>
-      <td class="num">${escapeHtml(r.accrued_interest)}</td>
-      <td class="${_PBR_RECON_CLASS[r.status] || ""}">${escapeHtml(t("pbr.status." + r.status))}</td>
-    </tr>`).join("");
-  wrap.classList.remove("hidden");
-}
-
-// 取り込みを実行して画面を更新する。auto=true は起動時の自動取り込み。
-async function runPbrSync({ force = false, auto = false } = {}) {
-  if (_pbrSyncing) return null;
-  _pbrSyncing = true;
-  const result = document.getElementById("pbr-sync-result");
-  const btn = document.getElementById("pbr-sync-btn");
-  if (btn) btn.disabled = true;
-  if (result) {
-    result.className = "settings-result ok";
-    result.textContent = t("pbr.syncRunning");
-    result.classList.remove("hidden");
-  }
-  try {
-    const resp = await fetch(apiUrl("/api/sync/pbr"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ force }),
-    });
-    if (!resp.ok) {
-      const err = await resp.json().catch(() => ({}));
-      throw new Error(err.detail || `HTTP ${resp.status}`);
-    }
-    const d = await resp.json();
-    if (result) {
-      result.className = "settings-result ok";
-      result.textContent = (auto ? t("pbr.autoSyncDone") + " " : "")
-        + t("pbr.syncDone", { parsed: d.parsed, deleted: d.deleted.total })
-        + (d.parsed_viewer ? " " + t("pbr.viewerImported", { count: d.parsed_viewer }) : "");
-    }
-    _renderPbrRecon(d.reconciliation);
-    if (d.skip_reasons && Object.keys(d.skip_reasons).length) {
-      console.info("pbr sync skip reasons:", d.skip_reasons);
-    }
-    // 残高が変わるので関連する表を作り直す
-    loadImportAccountsTable();
-    loadImportBatches();
-    _txAccountsLoaded = false;
-    await loadPbrSyncStatus();
-    loadInboxStatus();
-    return d;
-  } catch (e) {
-    if (result) {
-      result.className = "settings-result err";
-      result.textContent = t("pbr.syncFail", { error: e.message });
-      result.classList.remove("hidden");
-    }
-    if (auto) console.warn("pbr auto sync failed:", e.message);
-    return null;
-  } finally {
-    _pbrSyncing = false;
-    if (btn) btn.disabled = false;
-  }
-}
-
 // 画面上部に一時的な通知を出す（自動取り込みは非同期に走るため）。
 function _showBanner(text) {
   const host = document.querySelector(".main-content") || document.body;
@@ -3112,58 +2826,22 @@ function _showBanner(text) {
   return el;
 }
 
-document.getElementById("pbr-sync-btn")?.addEventListener("click", () => {
-  const force = !!document.getElementById("pbr-sync-force")?.checked;
-  runPbrSync({ force });
-});
-
-document.getElementById("pbr-purge-btn")?.addEventListener("click", () => {
-  const year = Number(document.getElementById("pbr-purge-year")?.value);
-  if (!year) {
-    alert(t("pbr.purgeNeedYear"));
-    return;
-  }
-  _clearDialogState();
-  _pbrPurgeYear = year;
-  _openDeleteDialog(t("pbr.purgeConfirmTitle"), t("pbr.purgeConfirmBody", { year }));
-});
-
 // ---- 集計の表示設定 -------------------------------------------------------
 
 // 保存済みの設定を読んでチェックボックスへ反映する。
+// 日次利息の設定は PBR Lending 固有なので、取引のある利用者にだけ出す。
 async function loadPrefs() {
   const box = document.getElementById("prefs-daily-interest");
   if (!box) return;
+  let d = {};
   try {
-    const d = await fetchJSON("/api/prefs");
-    box.checked = (d.prefs || {}).include_daily_interest !== false;
+    d = await fetchJSON("/api/prefs");
   } catch (e) {
-    // 読めない場合は既定（含める）のまま
-    box.checked = true;
+    // 読めない場合は既定（含める）のまま、設定も出さない
   }
-  _renderPrefsVisibility();
-}
-
-// PBR Lending を使っていない利用者には、PBR 固有の設定を出さない。
-// 表示の判断材料は /api/sync/pbr/status（利用者ごとの状態）から取る。
-function _renderPrefsVisibility() {
-  const st = _pbrStatus || {};
-  const daily = document.getElementById("prefs-daily-interest-row");
-  const pbr = document.getElementById("prefs-pbr-sync-row");
-  const empty = document.getElementById("prefs-empty");
-  if (!daily || !pbr || !empty) return;
-
-  // 日次利息の設定は PBR のデータがある人にだけ意味がある
-  const showDaily = !!st.has_pbr_data;
-  // 連携の入切は、サーバー側にクロール出力の設定があるときだけ選べる
-  const showPbr = !!st.available;
-
-  daily.classList.toggle("hidden", !showDaily);
-  pbr.classList.toggle("hidden", !showPbr);
-  empty.classList.toggle("hidden", showDaily || showPbr);
-
-  const box = document.getElementById("prefs-pbr-sync");
-  if (box) box.checked = !!st.enabled;
+  box.checked = (d.prefs || {}).include_daily_interest !== false;
+  document.getElementById("prefs-daily-interest-row").classList.toggle("hidden", !d.has_pbr_data);
+  document.getElementById("prefs-empty").classList.toggle("hidden", !!d.has_pbr_data);
 }
 
 // 設定を保存し、結果を表示する（成功時は onSaved を呼ぶ）。
@@ -3202,12 +2880,6 @@ document.getElementById("prefs-daily-interest")?.addEventListener("change", (ev)
     loadImportAccountsTable();
     _txAccountsLoaded = false;
   });
-});
-
-document.getElementById("prefs-pbr-sync")?.addEventListener("change", (ev) => {
-  const box = ev.currentTarget;
-  // 連携カードとナビの表示が変わるので状態を取り直す
-  _savePref("pbr_sync_enabled", box.checked, box, () => loadPbrSyncStatus());
 });
 
 // ---- AI エージェント連携（MCP） -------------------------------------------
@@ -3467,8 +3139,6 @@ async function loadSystemKeys() {
 // 利用者ごとの設定なので全員に、後半の共通設定は管理者にだけ出す（loadMeta）。
 async function loadAdminPage() {
   loadPrefs();
-  // 集計の設定の PBR 行は、PBR の状態（データの有無・連携の可否）で出し分ける
-  loadPbrSyncStatus();
   // 発行直後のトークンは、ページを離れて戻ったら出し続けない（画面に残さない）
   document.getElementById("mcp-new-token")?.classList.add("hidden");
   loadMcpTokens();
@@ -3698,7 +3368,7 @@ async function loadImportBatches() {
       `;
       tr.querySelector(".tx-link-btn").addEventListener("click", () => {
         const desc = `${b.exchange_label} / ${b.filename || "-"}（${t("filter.count", { count: b.existing_count })}）`;
-        showBatchDeleteDialog(b.id, desc, b);
+        showBatchDeleteDialog(b.id, desc);
       });
       _appendDetailToggle(tr, [
         { label: t("th.importedAt"), value: fmtDate(b.imported_at + "Z") },
@@ -4480,6 +4150,6 @@ function _applySettingsPageRole() {
   // 初期描画は現在の URL ハッシュから（直リンク・リロードで状態復元）。
   router();
   // 取り込みフォルダ: ポーラの無い構成では、未取り込みがあればここで 1 回取り込む
-  // （描画を待たせない）。PBR クローラーの状態はナビのタブと PBR パネルに使う。
-  loadPbrSyncStatus().then(() => loadInboxStatus({ autoSync: true }));
+  // （描画を待たせない）。
+  loadInboxStatus({ autoSync: true });
 })();
