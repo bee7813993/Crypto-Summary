@@ -12,9 +12,9 @@ PBR のデータは次の経路から入る。同じ出来事が複数の経路�
 するかも変わる。年やファイルの有無では決めず、出来事（日付・種類・資産）ごとに
 この優先順位で決める:
 
-              旧システム（〜2026-03-02）         新システム（2026-03-03〜）
-  利息・付与   日次レポート ＞ その他             取引履歴 ＞ その他 ＞ 日次レポート
-  入出金       入出金の記録 ＞ 日次レポートの貸出   取引履歴 ＞ その他
+              旧システム（〜2026-03-02）   新システム（2026-03-03〜）
+  利息・付与   日次レポート ＞ その他       取引履歴 ＞ その他 ＞ 日次レポート
+  入出金       日次レポート ＞ その他       取引履歴 ＞ その他
 
 利息:
   旧システムは利確（プレミアム移行・返還）した時に、新システムは毎日記録する。
@@ -23,11 +23,13 @@ PBR のデータは次の経路から入る。同じ出来事が複数の経路�
   他の経路があればそちらを使う。
 
 入出金:
-  旧システムでは入金＝貸出開始だったので、日次レポートの「貸出数量」は入金を表す。
-  ただし入金から貸出まで数日空くことがあり（実例: 年末の入金が 4 日後に貸出）、
-  日付だけでは同じ入金か判断できない。入出金の記録（入出金履歴・クローラー画面・
-  手動追加）に金額の合う入金があればそちらを残し、無いものだけを貸出数量で補う
-  （match_lendings）。新システムの「貸出」は内部移動なので入金とはみなさない。
+  旧システムの入金は、日次レポートの「貸出数量」そのもの。手作りの CSV や
+  クローラー画面にも同じ入金があれば、日次レポートの方に置き換える。日付が数日
+  違うことがあるので（実例: 手作り CSV の年末の入金が、レポートでは 4 日後）、
+  日付の近さと金額で対応付ける（match_deposits）。
+  手動で追加した取引は消さない。同じ入金が手動で追加してあれば、二重にならない
+  よう日次レポートの方を記録しない。
+  新システムの「貸出」は内部移動なので入金とはみなさない。
 """
 from __future__ import annotations
 
@@ -50,8 +52,7 @@ OLD_SYSTEM_LAST_DAY = date(2026, 3, 2)
 #: クローラー同期の洗い替えで消さないために使う（SUMM の "summ:" と同じ仕組み）。
 HISTORY_ID_PREFIX = "pbrh:"
 
-#: 日次レポートの「貸出数量」から補った入金の ID に付ける接頭辞。
-#: 入出金の記録が後から届いたら、そちらに譲って取り除く。
+#: 日次レポートの「貸出数量」から作った入金の ID に付ける接頭辞。
 LENDING_DEPOSIT_ID_PREFIX = "pbrd:"
 
 #: クローラー同期が書き込むソース
@@ -64,9 +65,9 @@ LINKED_SOURCES = ("pbr", "pbr_lending", "pbr_transfers", CRAWL_SOURCE)
 # 取り込み経路のデータではない（＝置き換えない）取引の ID の接頭辞
 _FOREIGN_ID_PREFIXES = ("manual:", "summ:")
 
-# 入金から貸出までの日数の幅。1 日ぶんの後ろは、日付の取り方のずれを許すため。
-_LENT_WITHIN = timedelta(days=7)
-_LENT_BEFORE = timedelta(days=1)
+# 他の経路の入金の日付が、日次レポートの日付からずれてよい幅（前と後ろ）
+_EARLIER_BY = timedelta(days=7)
+_LATER_BY = timedelta(days=1)
 # 手作りの CSV には 0.0499302699999999988 のような丸め誤差がある
 _AMOUNT_TOLERANCE = Decimal("0.00000001")
 
@@ -117,7 +118,8 @@ def _is_daily_report(tx: CanonicalTx) -> bool:
 def day_kind_asset(tx: CanonicalTx) -> EventKey | None:
     """取引が表す出来事のキー。日付・種類・資産で特定できないものは None。"""
     if is_lending_deposit(tx):
-        # 実際の入金日ではないので、日付では突き合わせない（match_lendings を使う）
+        # 他の経路とは日付が数日ずれうるので、日付では突き合わせない
+        # （match_deposits を使う）。移行日に新システムで入庫があっても別の入金。
         return None
     if is_history(tx) and (tx.raw or {}).get("取引区分") == "システム移行":
         # 移行時に引き継いだ利息は、他のどの経路にも無い。同じ日の旧システムの
@@ -141,55 +143,43 @@ def event_key(tx: CanonicalTx) -> EventKey | None:
 
 
 # ---------------------------------------------------------------------------
-# 日次レポートの貸出数量と、入金の記録との対応付け
+# 旧システムの入金どうしの対応付け
 # ---------------------------------------------------------------------------
 
-def match_lendings(
-    lendings: Iterable[CanonicalTx], transactions: Iterable[CanonicalTx],
-) -> dict[str, bool]:
-    """入金の記録で説明できる貸出を {貸出の ID: 金額が一致したか} で返す。
+def match_deposits(
+    deposits: Iterable[CanonicalTx], others: Iterable[CanonicalTx],
+) -> dict[str, list[CanonicalTx]]:
+    """deposits と同じ入金を others から探し、{ID: 同じ入金を表す取引} で返す。
 
-    transactions には入金以外が混ざっていてよい（旧システムの入金だけを見る）。
-    1 日の貸出数量は合算値なので、複数の入金の合計とも照らし合わせる。
-    金額が合わなくても、対応の付かない入金が近くにあれば説明済みとみなす。
-    入金の記録がある期間なので、足すと二重計上になるおそれの方が大きい。
+    others には入金以外が混ざっていてよい（旧システムの入金だけを見る）。
+    日次レポートは 1 日の合算値なので、others の複数の入金の合計とも照らし合わせる。
+    1 つの取引が複数の入金に対応することはない。
     """
-    pool: dict[str, list[tuple[date, Decimal]]] = {}
-    for tx in transactions:
-        key = day_kind_asset(tx)
-        if (key is None or key[1] != "deposit" or is_history(tx)
-                or not is_old_system(key[0]) or tx.received_amount is None):
-            continue
-        pool.setdefault(key[2], []).append((key[0], tx.received_amount))
-    for deposits in pool.values():
-        deposits.sort()
+    pool: dict[str, list[CanonicalTx]] = {}
+    for tx in others:
+        if (tx.type == TxType.DEPOSIT and tx.received_amount is not None
+                and not is_history(tx) and is_old_system(tx_day(tx))):
+            pool.setdefault(asset_name(tx.received_asset or ""), []).append(tx)
+    for txs in pool.values():
+        txs.sort(key=lambda t: (tx_day(t), t.id))
 
-    def nearby(lending: CanonicalTx) -> list[tuple[date, Decimal]]:
-        day = tx_day(lending)
-        return [d for d in pool.get(lending.received_asset or "", [])
-                if day - _LENT_WITHIN <= d[0] <= day + _LENT_BEFORE]
-
-    result: dict[str, bool] = {}
-    pending: list[CanonicalTx] = []
-    for lending in sorted(lendings, key=lambda t: (t.timestamp, t.id)):
-        deposits = nearby(lending)
-        # 件数の少ない組、同じ件数なら貸出日に近い（新しい）組から試す
+    result: dict[str, list[CanonicalTx]] = {}
+    for deposit in sorted(deposits, key=lambda t: (t.timestamp, t.id)):
+        day = tx_day(deposit)
+        rest = pool.get(asset_name(deposit.received_asset or ""), [])
+        nearby = [t for t in rest if day - _EARLIER_BY <= tx_day(t) <= day + _LATER_BY]
+        # 件数の少ない組、同じ件数なら日付の新しい組から試す
         run = next((
-            deposits[i:i + size]
-            for size in range(1, len(deposits) + 1)
-            for i in range(len(deposits) - size, -1, -1)
-            if abs(sum(a for _, a in deposits[i:i + size]) - lending.received_amount)
-            <= _AMOUNT_TOLERANCE
+            nearby[i:i + size]
+            for size in range(1, len(nearby) + 1)
+            for i in range(len(nearby) - size, -1, -1)
+            if abs(sum(t.received_amount for t in nearby[i:i + size])
+                   - deposit.received_amount) <= _AMOUNT_TOLERANCE
         ), None)
-        if run is None:
-            pending.append(lending)
-            continue
-        for deposit in run:
-            pool[lending.received_asset].remove(deposit)
-        result[lending.id] = True
-    for lending in pending:
-        if nearby(lending):
-            result[lending.id] = False
+        if run is not None:
+            result[deposit.id] = run
+            for tx in run:
+                rest.remove(tx)
     return result
 
 
@@ -229,22 +219,27 @@ def reconcile_crawl(
             elif key in direct and not crawl_wins:
                 superseded[tx.id] = f"official_import_exists:{tx_day(tx).year}"
 
-    # 手作りの CSV や手動追加は、同じ入金でも日付が数日ずれていることがある
-    viewer_keys = {event_key(t) for t in viewer_txs}
-    same_deposit = match_lendings(
-        [t for t in viewer_txs if t.type == TxType.DEPOSIT
-         and t.id not in superseded and is_old_system(tx_day(t))],
-        [t for t in imported if day_kind_asset(t) not in viewer_keys])
-    superseded.update(
-        (tx_id, "deposit_already_recorded") for tx_id, exact in same_deposit.items()
-        if exact)
+    # 同じ入金でも日付が数日ずれていることがある
+    def left() -> list[CanonicalTx]:
+        return [t for t in viewer_txs if t.id not in superseded
+                and t.type == TxType.DEPOSIT and is_old_system(tx_day(t))]
 
-    kept = [t for t in (*crawl_txs, *viewer_txs) if t.id not in superseded]
-    keys = {event_key(t) for t in kept} - {None}
+    def supersede(deposits: Iterable[CanonicalTx]) -> None:
+        superseded.update(
+            (t.id, f"official_import_exists:{tx_day(t).year}") for t in deposits)
+
     lendings = [t for t in imported if is_lending_deposit(t)]
-    matched = match_lendings(lendings, [*imported, *kept])
+    for run in match_deposits(lendings, left()).values():
+        supersede(run)
+    viewer_keys = {event_key(t) for t in viewer_txs}
+    recorded = [t for t in imported if not is_lending_deposit(t)
+                and day_kind_asset(t) not in viewer_keys]
+    matched = match_deposits(left(), recorded)
+    supersede([t for t in viewer_txs if t.id in matched])
+
+    keys = {event_key(t) for t in (*crawl_txs, *viewer_txs)
+            if t.id not in superseded} - {None}
     outranked = [t for t in partial if event_key(t) in keys]
-    outranked.extend(t for t in lendings if t.id in matched)
     return superseded, outranked
 
 
@@ -299,11 +294,17 @@ def reconcile_daily_report(
         else:
             drop[tx.id] = "interest_already_recorded"
 
-    matched = match_lendings([t for t in txs if is_lending_deposit(t)], existing)
-    for tx_id, exact in matched.items():
-        drop[tx_id] = "deposit_already_recorded" if exact else "deposit_amount_mismatch"
+    lendings = [t for t in txs if is_lending_deposit(t)]
+    manual = [t for t in existing if t.id.startswith(_FOREIGN_ID_PREFIXES)]
+    for tx_id in match_deposits(lendings, manual):
+        drop[tx_id] = "deposit_already_recorded"
+    replaceable = [t for t in existing if not is_lending_deposit(t)
+                   and not t.id.startswith(_FOREIGN_ID_PREFIXES)]
+    for run in match_deposits(
+            [t for t in lendings if t.id not in drop], replaceable).values():
+        stale.extend(t.id for t in run)
 
-    # 同じ貸出から補った入金が、別のソース ID で取り込み済みの場合
+    # 同じレポートを別のソース ID で取り込み済みの場合
     lent = {(tx_day(t), t.received_asset) for t in txs if is_lending_deposit(t)}
     stale.extend(t.id for t in existing
                  if is_lending_deposit(t) and (tx_day(t), t.received_asset) in lent)
@@ -328,6 +329,9 @@ def reconcile_transfers(
             drop[tx.id] = "official_history_exists"
         elif key in daily and is_old_system(key[0]):
             drop[tx.id] = "daily_report_exists"
+    lendings = [t for t in existing if is_lending_deposit(t)]
+    for run in match_deposits(lendings, txs).values():
+        drop.update((t.id, "daily_report_exists") for t in run)
     txs = _drop(adapter, ledger, txs, drop)
 
     keys = {event_key(t) for t in txs} - {None}
@@ -339,7 +343,5 @@ def reconcile_transfers(
             # 新システムの期間の日次レポートは利確した分しか持たない
             or (_is_daily_report(old) and not is_old_system(key[0])))
     ]
-    stale.extend(match_lendings(
-        [t for t in existing if is_lending_deposit(t)], [*existing, *txs]))
     _replace(adapter, ledger, stale)
     return txs

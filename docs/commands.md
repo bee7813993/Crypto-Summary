@@ -294,10 +294,10 @@ crypto-summary import --file wallet_history_20260302_20261220.csv --exchange pbr
   置き換え、後からの同期・旧形式の取り込みではその分を飛ばす
   （`skip_reasons` に `official_history_exists` として計上）。
 
-旧システム（〜2026-03-02）の分は貸出日次レポートを取り込む。入出金履歴があれば併せて入れる:
+旧システム（〜2026-03-02）の分は貸出日次レポートを取り込む:
 
-- 貸出日次レポート = 利確した利息を REWARD、貸出数量を DEPOSIT として記録する
-  （旧システムでは入金＝貸出開始）。入出金の記録に同じ入金があれば、そちらを残す。
+- 貸出日次レポート = 利確した利息を REWARD、貸出数量（旧システムの入金）を DEPOSIT として
+  記録する。同じ入金が入出金履歴やクローラー画面側にあれば置き換える。
   新システムの期間の貸出数量は内部移動なので計上しない。
 - 入出金履歴 = 入庫/出庫に加え、利息・返還利息・プレミアム満期を REWARD として記録する。
   貸出・返還は貸出準備ウォレットとの内部移動なのでスキップする。
@@ -307,11 +307,10 @@ crypto-summary import --file wallet_history_20260302_20261220.csv --exchange pbr
 
 | `skip_reasons` | 意味 |
 |---|---|
-| `deposit_already_recorded` | 貸出数量に対応する入金の記録がある |
-| `deposit_amount_mismatch` | 近い日に入金の記録があるが金額が合わない（足していないので要確認） |
+| `deposit_already_recorded` | 同じ入金が手動で追加してある |
 | `old_system_return` | 旧システムの返還・手数料。出金は入出金履歴で取り込む |
 | `interest_already_recorded` | 新システムの期間の利息が他のデータにある |
-| `daily_report_exists` | 旧システムの利息が日次レポートで取り込み済み |
+| `daily_report_exists` | 旧システムの入金・利息が日次レポートで取り込み済み |
 | `official_history_exists` | 取引履歴で取り込み済み |
 
 ---
@@ -398,8 +397,7 @@ crypto-summary sync-pbr
 除いて取り込む（同じ期間はクロール結果を正とする）。さらに、直接取り込んだデータに
 同じ日・種類・通貨の取引があれば、ビューア側のその行を飛ばす
 （`skip_reasons` に `official_import_exists:<年>` として計上。取引履歴 CSV によるものは
-`official_history_exists`）。日次レポートの貸出数量から補った入金は、ビューア側に
-入金の記録があればそちらに入れ替える。
+`official_history_exists`）。旧システムの入金は日付が数日ずれていても金額で対応付ける。
 公式 CSV はクローラー画面・Crypto-Summary のどちらに読ませてもよく、
 両方に読ませても重複しない。
 

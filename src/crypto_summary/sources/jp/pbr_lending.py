@@ -13,10 +13,8 @@
   利確した利息: 「利確数量」列が >0 の行を REWARD にする（実際の受取）。
                 「予定利息」列は未受取なので記録しない。移行の時点で未受取だった分は、
                 新システムの取引履歴 (pbr_history) の「システム移行」の行から入る。
-  貸出数量    : 旧システムでは入金＝貸出開始だったので、入金として DEPOSIT にする。
-                ただし入出金の記録（入出金履歴・クローラー画面への手動インポート・
-                手動追加）に同じ入金があれば、実際の入金日を持つそちらを正とし、
-                取り込み時に落とす。記録が後から届いた場合は入れ替わる (pbr_events)。
+  貸出数量    : 旧システムの入金。DEPOSIT にする。手作りの CSV やクローラー画面に
+                同じ入金があれば、こちらに置き換える (pbr_events)。
 
 記録しないもの:
   - 新システム（2026-03-03～）の貸出数量。貸出準備ウォレットからの内部移動で、
@@ -90,7 +88,7 @@ class PbrLendingCsvSource(CsvSourceAdapter):
         ts    = datetime.strptime(row["日付"].strip(), _DATE_FMT).replace(tzinfo=timezone.utc)
         asset = row["通貨種別"].strip().upper()
 
-        # --- 旧システムの貸出＝入金（入金の記録があれば reconcile で落とす） ---
+        # --- 旧システムの貸出数量＝入金 ---
         if is_old_system(ts.date()):
             lent = _d(row.get("貸出数量") or "")
             if lent > _ZERO:

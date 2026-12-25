@@ -186,60 +186,57 @@ def test_any_order_gives_the_same_balance(
         assert _balances(db) == expected, order
 
 
-# ---- 貸出数量と入金の記録 ----
+# ---- 旧システムの入金は日次レポートの貸出数量 ----
 
-def test_lending_fills_deposits_when_there_is_no_record(files, db_path):
+def _deposits(db_path: Path) -> list[tuple[str, str, Decimal]]:
+    return [(t.timestamp.date().isoformat(), t.received_asset, t.received_amount)
+            for t in _all(db_path) if t.type == TxType.DEPOSIT]
+
+
+_REPORTED = [("2026-01-03", "BTC", Decimal("0.5")), ("2026-01-13", "USDC", Decimal("300"))]
+
+
+def test_lending_quantity_is_the_deposit(files, db_path):
     import_file(db_path, "pbr", "pbr", files["daily"])
-    lent = [t for t in _all(db_path) if t.type == TxType.DEPOSIT]
-    assert [(t.received_asset, t.received_amount) for t in lent] == [
-        ("BTC", Decimal("0.5")), ("USDC", Decimal("300"))]
-    assert all(t.id.startswith(LENDING_DEPOSIT_ID_PREFIX) for t in lent)
+    assert _deposits(db_path) == _REPORTED
+    assert all(t.id.startswith(LENDING_DEPOSIT_ID_PREFIX)
+               for t in _all(db_path) if t.type == TxType.DEPOSIT)
 
 
 @pytest.mark.parametrize("order", [("daily", "transfers"), ("transfers", "daily")])
-def test_recorded_deposit_wins_over_lending(files, db_path, order):
-    """実際の入金日（12/30）を持つ記録の方を残す。どちらを先に入れても同じ。"""
+def test_report_wins_over_other_deposit_records(files, db_path, order):
+    """手作りの CSV に同じ入金があっても、公式のレポートの日付と金額になる。"""
     results = {name: import_file(db_path, "pbr", "pbr", files[name]) for name in order}
-    deposits = [t for t in _all(db_path) if t.type == TxType.DEPOSIT]
-    assert [t.timestamp.date().isoformat() for t in deposits] == [
-        "2025-12-30", "2026-01-13", "2026-01-13"]
+    assert _deposits(db_path) == _REPORTED
     if order[0] == "daily":
-        assert results["transfers"].replaced == 2
+        assert results["transfers"].skip_reasons == {"daily_report_exists": 3}
     else:
-        assert results["daily"].skip_reasons == {"deposit_already_recorded": 2}
+        assert results["daily"].replaced == 3
 
 
-def test_manual_deposit_counts_as_a_record(files, db_path):
+def test_manual_deposit_is_kept_and_not_doubled(files, db_path):
     _seed(db_path, "manual:1", "2026-01-13", "USDC", "300")
-    import_file(db_path, "pbr", "pbr", files["daily"])
-    usdc = [t.id for t in _all(db_path) if t.received_asset == "USDC"]
-    assert usdc == ["manual:1"]
+    result = import_file(db_path, "pbr", "pbr", files["daily"])
+    assert result.skip_reasons == {"deposit_already_recorded": 1}
+    assert [t.id for t in _all(db_path) if t.received_asset == "USDC"] == ["manual:1"]
 
 
-def test_reimport_after_adding_the_real_deposit_removes_the_lending(files, db_path):
-    """正確な入金日を後から手動で足して入れ直すと、貸出から補った入金は消える。"""
+def test_reimport_after_adding_the_same_deposit_manually(files, db_path):
+    """レポートを取り込んだ後に同じ入金を手動で足して入れ直しても、二重に残らない。"""
     import_file(db_path, "pbr", "pbr", files["daily"])
     _seed(db_path, "manual:1", "2025-12-30", "BTC", "0.5")
     result = import_file(db_path, "pbr", "pbr", files["daily"])
     assert (result.replaced, result.skip_reasons) == (1, {"deposit_already_recorded": 1})
-    deposits = [t.id for t in _all(db_path)
-                if t.type == TxType.DEPOSIT and t.received_asset == "BTC"]
-    assert deposits == ["manual:1"]
+    assert [d for d in _deposits(db_path) if d[1] == "BTC"] == [
+        ("2025-12-30", "BTC", Decimal("0.5"))]
 
 
-def test_nearby_deposit_of_another_amount_is_not_doubled(files, db_path):
-    """入金の記録があるのに金額が違うときは足さず、件数で知らせる。"""
-    _seed(db_path, "x", "2026-01-12", "USDC", "299")
-    result = import_file(db_path, "pbr", "pbr", files["daily"])
-    assert result.skip_reasons == {"deposit_amount_mismatch": 1}
-    assert [t.id for t in _all(db_path) if t.received_asset == "USDC"] == ["x"]
-
-
-def test_unrelated_deposit_does_not_hide_a_lending(files, db_path):
-    """離れた日の入金や、別の貸出に対応する入金では説明できない。"""
-    _seed(db_path, "x", "2025-12-01", "USDC", "300")
+@pytest.mark.parametrize("day, amount", [("2025-12-01", "300"), ("2026-01-12", "50")])
+def test_different_deposit_is_kept(files, db_path, day, amount):
+    """日付が離れている入金や金額の違う入金は別の入金。レポート側も必ず記録する。"""
+    _seed(db_path, "x", day, "USDC", amount)
     import_file(db_path, "pbr", "pbr", files["daily"])
-    assert _balances(db_path)["USDC"] == Decimal("600")
+    assert _balances(db_path)["USDC"] == Decimal("300") + Decimal(amount)
 
 
 def test_same_report_under_another_default_source_is_not_doubled(files, db_path):
@@ -252,7 +249,7 @@ def test_same_report_under_another_default_source_is_not_doubled(files, db_path)
 
 # ---- クローラー同期 ----
 
-def test_viewer_deposits_survive_after_importing_daily_report(files, crawl_dir, db_path):
+def test_deposits_survive_sync_after_importing_daily_report(files, crawl_dir, db_path):
     """回帰: 日次レポートを入れて同期すると、同じ年の入金が台帳から消えていた。"""
     sync_pbr_crawl(db_path, crawl_dir)
     before = _balances(db_path)
@@ -260,14 +257,32 @@ def test_viewer_deposits_survive_after_importing_daily_report(files, crawl_dir, 
     assert _balances(db_path) == before
     result = sync_pbr_crawl(db_path, crawl_dir)
     assert _balances(db_path) == before
-    assert result["skip_reasons"]["official_import_exists:2026"] == 1   # 1/13 の利確
+    assert _deposits(db_path)[:2] == _REPORTED
+    # 12/30 の BTC、1/13 の USDC 2 件と利確
+    assert result["skip_reasons"]["official_import_exists:2025"] == 1
+    assert result["skip_reasons"]["official_import_exists:2026"] == 3
 
 
-def test_dry_run_counts_match_the_real_sync(files, crawl_dir, db_path):
-    import_file(db_path, "pbr", "pbr", files["daily"])
+def test_official_files_leave_nothing_from_the_crawler(files, crawl_dir, db_path):
+    """公式ファイルを重ねるだけで、クローラー由来のデータはすべて置き換わる。"""
+    sync_pbr_crawl(db_path, crawl_dir)
+    for name in ("daily", "lending", "wallet"):
+        import_file(db_path, "pbr", "pbr", files[name])
+    assert {t.source for t in _all(db_path)} == {"pbr"}
+    assert _balances(db_path) == _expected()
+
+
+def test_dry_run_counts_match_the_real_sync(crawl_dir, db_path, tmp_path, pbr_today):
+    pbr_today(2027)
+    report = tmp_path / "new_days.csv"
+    report.write_text("\n".join([
+        ",".join(_DAILY_COLUMNS),
+        ",".join(_daily_row("2026-03-04", "BTC", **{_RETURN: "0.022"}).values()),
+    ]) + "\n", encoding="cp932")
+    import_file(db_path, "pbr", "pbr", report)
     preview = sync_pbr_crawl(db_path, crawl_dir, dry_run=True)
     result = sync_pbr_crawl(db_path, crawl_dir)
-    assert preview["deleted"] == result["deleted"] == {"pbr": 2, "total": 2}
+    assert preview["deleted"] == result["deleted"] == {"pbr": 1, "total": 1}
 
 
 def test_sync_does_not_wash_the_old_system_period(files, crawl_dir, db_path, tmp_path):
