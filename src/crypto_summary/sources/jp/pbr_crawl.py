@@ -51,7 +51,13 @@ from pathlib import Path
 from ...core.ledger import Ledger
 from ...core.models import CanonicalTx, TxType
 from ..base import CsvSourceAdapter
-from .pbr_history import HISTORY_ID_PREFIX, event_key, history_event_keys
+from .pbr_events import (
+    CRAWL_SOURCE,
+    HISTORY_ID_PREFIX,
+    OLD_SYSTEM_LAST_DAY,
+    linked_txs,
+    reconcile_crawl,
+)
 
 #: クローラーの出力ファイル名(いずれも outputs ディレクトリ直下)
 ARTIFACT_NAME = "pbrlending_crawled.latest.json"
@@ -66,7 +72,7 @@ VIEWER_TRANSFERS_NAME = "viewer_transfers.json"
 ENV_VAR = "PBR_CRAWL_DIR"
 
 #: このアダプタが書き込むソース ID(公式 CSV 由来の "pbr" とは分離する)
-SOURCE_ID = "pbr_crawl"
+SOURCE_ID = CRAWL_SOURCE
 
 #: 洗い替え時に同じ期間から取り除く旧ソース。
 #: 手作りの CSV で取り込んだクロール期間のデータを一度だけ掃除するためのもの。
@@ -85,7 +91,8 @@ SETTLE_SECONDS = 30
 #: 同じクロール結果でも結果が変わるため、記録済みの版が古ければ再同期する。
 #:   1: クロール結果 (pbrlending_crawled.latest.json) のみ
 #:   2: ビューアへ手動インポートした過年度データ (viewer_*.json) も取り込む
-SYNC_FORMAT_VERSION = 2
+#:   3: 直接取り込んだデータとの重複を、年単位ではなく出来事の単位で取り除く
+SYNC_FORMAT_VERSION = 3
 
 _DATE_FMT = "%Y-%m-%d"
 _ZERO = Decimal("0")
@@ -355,14 +362,12 @@ class PbrViewerStateSource(CsvSourceAdapter):
     手動インポートしたものが唯一の情報源になる。ファイルは公式 CSV と同じ
     列構成なので、pbr_transfers / pbr_lending と同じ意味論で変換する。
 
-    二重計上を避けるための 2 つの制約:
-      1. ``crawl_window`` の期間は読まない。クロールがカバーする期間は
-         クロール結果を正とする（viewer_ledger.json はクロール分と手動分が
-         混在した表示用の状態なので、そのまま全部読むと重複する）。
-         その期間の外側は前後どちらも取り込む。クロール結果が無ければ
-         (``crawl_window is None``) 全期間を取り込む。
-      2. ``skip_years`` に入っている年は丸ごと読まない。呼び出し側が
-         「公式 CSV を Crypto-Summary に直接取り込み済みの年」を渡す。
+    ``crawl_window`` の期間は読まない。クロールがカバーする期間は
+    クロール結果を正とする（viewer_ledger.json はクロール分と手動分が
+    混在した表示用の状態なので、そのまま全部読むと重複する）。
+    その期間の外側は前後どちらも取り込む。クロール結果が無ければ
+    (``crawl_window is None``) 全期間を取り込む。
+    Crypto-Summary に直接取り込み済みの取引との重複は、呼び出し側が取り除く。
     """
 
     def load(self, path: Path) -> list[CanonicalTx]:  # pragma: no cover - 未使用
@@ -371,35 +376,29 @@ class PbrViewerStateSource(CsvSourceAdapter):
     def load_viewer_state(
         self, crawl_dir: Path, *,
         crawl_window: tuple[datetime, datetime] | None,
-        skip_years: frozenset[int],
     ) -> list[CanonicalTx]:
         self._reset_skips()
         occurrences: dict[str, int] = {}
         txs: list[CanonicalTx] = []
         txs.extend(self._transfer_txs(
             _viewer_rows(crawl_dir / VIEWER_TRANSFERS_NAME),
-            crawl_window, skip_years, occurrences,
+            crawl_window, occurrences,
         ))
         txs.extend(self._ledger_txs(
             _viewer_rows(crawl_dir / VIEWER_LEDGER_NAME),
-            crawl_window, skip_years, occurrences,
+            crawl_window, occurrences,
         ))
         txs.sort(key=lambda t: (t.timestamp, t.id))
         return txs
 
     def _in_scope(
         self, row: dict, crawl_window: tuple[datetime, datetime] | None,
-        skip_years: frozenset[int],
     ) -> str | None:
         """採用する行なら日付文字列を、対象外なら None を返す。"""
         raw_date = str(row.get("日付", "")).strip()
         try:
             day = _date.fromisoformat(raw_date)
         except ValueError:
-            return None
-        if day.year in skip_years:
-            # 公式 CSV を直接取り込み済みの年。二重計上になるので読まない。
-            self._skip(f"official_import_exists:{day.year}")
             return None
         if crawl_window is not None:
             crawl_start, crawl_end = crawl_window
@@ -410,11 +409,11 @@ class PbrViewerStateSource(CsvSourceAdapter):
 
     def _transfer_txs(
         self, rows: list[dict], crawl_window: tuple[datetime, datetime] | None,
-        skip_years: frozenset[int], occurrences: dict[str, int],
+        occurrences: dict[str, int],
     ) -> list[CanonicalTx]:
         txs: list[CanonicalTx] = []
         for row in sorted(rows, key=_viewer_sort_key):
-            day_str = self._in_scope(row, crawl_window, skip_years)
+            day_str = self._in_scope(row, crawl_window)
             if day_str is None:
                 continue
             kind = str(row.get("区分", "")).strip()
@@ -439,11 +438,11 @@ class PbrViewerStateSource(CsvSourceAdapter):
 
     def _ledger_txs(
         self, rows: list[dict], crawl_window: tuple[datetime, datetime] | None,
-        skip_years: frozenset[int], occurrences: dict[str, int],
+        occurrences: dict[str, int],
     ) -> list[CanonicalTx]:
         txs: list[CanonicalTx] = []
         for row in sorted(rows, key=_viewer_sort_key):
-            day_str = self._in_scope(row, crawl_window, skip_years)
+            day_str = self._in_scope(row, crawl_window)
             if day_str is None:
                 continue
             for column, label in _VIEWER_LEDGER_COLUMNS:
@@ -964,14 +963,9 @@ def sync_pbr_crawl(
 
     ledger = Ledger(db_path)
     try:
-        # 公式 CSV を直接取り込み済みの年は、ビューア側の同じデータを読まない。
-        # 取引履歴 (pbr_history) は新システムの期間しか持たないので、あってもその年が
-        # 揃ったことにはならない（年初の旧システム分はビューア側から読む必要がある）。
-        official_years = frozenset(ledger.years_with_source(
-            list(LEGACY_SOURCES), ignore_prefixes=(HISTORY_ID_PREFIX,)))
         viewer = PbrViewerStateSource(SOURCE_ID)
         viewer_txs = viewer.load_viewer_state(
-            directory, crawl_window=crawl_window, skip_years=official_years)
+            directory, crawl_window=crawl_window)
         txs = crawl_txs + viewer_txs
         if not txs:
             # 壊れた入力で期間を空にしてしまわないための安全弁。
@@ -991,14 +985,23 @@ def sync_pbr_crawl(
         for reason, count in viewer.skip_reasons.items():
             skip_reasons[reason] = skip_reasons.get(reason, 0) + count
 
-        # 公式の取引履歴 CSV で取り込み済みの出来事は、そちらを正とする。
+        # 当年の旧形式データ (pbr) は、クロールが扱う新システムの期間だけ洗い替える。
+        legacy = [s for s in _delete_sources(crawl_window[1])
+                  if s != SOURCE_ID] if crawl_window else []
+        legacy_start = max(
+            crawl_window[0],
+            _utc_midnight(OLD_SYSTEM_LAST_DAY.isoformat()) + timedelta(days=1),
+        ) if legacy else None
+
+        # 直接取り込み済みの出来事と突き合わせる（優先順位は pbr_events）。
         # 期間は上で決めてあるので、すべて取り込み済みでも古いクロール分は消える。
-        covered = history_event_keys(ledger, (*LEGACY_SOURCES, SOURCE_ID))
-        superseded = {t.id for t in txs if event_key(t) in covered}
-        if superseded:
-            txs = [t for t in txs if t.id not in superseded]
-            viewer_txs = [t for t in viewer_txs if t.id not in superseded]
-            skip_reasons["official_history_exists"] = len(superseded)
+        superseded, outranked = reconcile_crawl(
+            crawl_txs, viewer_txs, linked_txs(ledger, SOURCE_ID),
+            legacy_replaced_from=legacy_start)
+        txs = [t for t in txs if t.id not in superseded]
+        viewer_txs = [t for t in viewer_txs if t.id not in superseded]
+        for reason in superseded.values():
+            skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
 
         result: dict = {
             "ok": True,
@@ -1023,17 +1026,14 @@ def sync_pbr_crawl(
         }
 
         # 自前のデータ (pbr_crawl) は取り込む全期間を洗い替える。
-        # 公式 CSV 由来 (pbr) はクロールがカバーする期間だけに限る。
+        # 旧形式の CSV 由来 (pbr) はクロールがカバーする期間だけに限る。
         # ビューア由来の期間まで消すと、直接取り込んだ過年度データを失う。
         # 公式の取引履歴 (HISTORY_ID_PREFIX) はどのソースにあっても消さない。
         delete_specs: list[tuple[list[str], datetime, datetime]] = [
             ([SOURCE_ID], start, end_exclusive)
         ]
-        if crawl_window:
-            legacy = [s for s in _delete_sources(crawl_window[1])
-                      if s != SOURCE_ID]
-            if legacy:
-                delete_specs.append((legacy, *crawl_window))
+        if legacy_start is not None and legacy_start < crawl_window[1]:
+            delete_specs.append((legacy, legacy_start, crawl_window[1]))
 
         counts: dict[str, int] = {}
         for sources, spec_start, spec_end in delete_specs:
@@ -1041,6 +1041,14 @@ def sync_pbr_crawl(
                 sources, spec_start, spec_end, keep_prefixes=(HISTORY_ID_PREFIX,),
             ).items():
                 counts[src] = counts.get(src, 0) + n
+        # 期間の洗い替えで消える分は、上で数えてある
+        outranked = [
+            t for t in outranked
+            if not any(t.source in sources and spec_start <= t.timestamp < spec_end
+                       for sources, spec_start, spec_end in delete_specs)
+        ]
+        for t in outranked:
+            counts[t.source] = counts.get(t.source, 0) + 1
 
         if dry_run:
             result["deleted"] = {**counts, "total": sum(counts.values())}
@@ -1057,6 +1065,7 @@ def sync_pbr_crawl(
             filename=ARTIFACT_NAME,
             prune_batch_source=SOURCE_ID,
             keep_prefixes=(HISTORY_ID_PREFIX,),
+            delete_ids=[t.id for t in outranked],
         )
         cursor = ledger.get_cursor(SOURCE_ID)
         if cursor is None or last_row > cursor:

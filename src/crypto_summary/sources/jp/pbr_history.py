@@ -16,7 +16,7 @@
   システム移行  : 旧システムから引き継いだ契約。未受取の利息（予定利息数量）だけを
                   REWARD(daily_interest) として記録する。旧システムのデータは
                   利確した利息しか持たないので、ここで入れないと欠落する。
-                  元本は旧システムの入出金履歴で記録済みなので入れない。
+                  元本は旧システムの日次レポート・入出金履歴から入るので入れない。
   貸出 / 返還   : 貸出準備ウォレット ⇔ 貸出 の内部移動。記録しない。
 
 獲得利息数量を記録しない理由:
@@ -44,12 +44,12 @@
   突き合わせを期間ではなく出来事の単位にしているのは、2 ファイルを別々に
   取り込むため（片方だけの時点で、もう片方が担う取引まで消さない）と、
   期間の途切れたエクスポートがあっても間のデータを失わないため。
+  旧システムの期間も含めた優先順位は pbr_events にまとめてある。
 """
 from __future__ import annotations
 
 import csv
 import io
-import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -57,13 +57,10 @@ from typing import TYPE_CHECKING
 
 from ...core.models import CanonicalTx, TxType
 from ..base import CsvSourceAdapter, read_csv_text
+from .pbr_events import HISTORY_ID_PREFIX, asset_name, event_key, is_history, linked_txs
 
 if TYPE_CHECKING:
     from ...core.ledger import Ledger
-
-#: この形式の取引の ID に付ける接頭辞。別経路のデータと見分け、クローラー同期の
-#: 洗い替えで消さないために使う（SUMM のレポートの "summ:" と同じ仕組み）。
-HISTORY_ID_PREFIX = "pbrh:"
 
 _LENDING_COLUMNS = frozenset(
     {"取引日時", "レンディングID", "取引区分", "通貨名", "予定利息数量", "獲得利息数量"})
@@ -76,15 +73,6 @@ _ZERO = Decimal("0")
 
 _MIGRATION = "システム移行"
 _INTEREST = "利息"
-
-# "USDC(ERC20)" のように通貨名に付くネットワーク名。資産としては USDC。
-_NETWORK_SUFFIX = re.compile(r"\s*[(（][^)）]*[)）]$")
-
-# 別経路のデータではない（＝置き換えない）取引の ID の接頭辞
-_FOREIGN_ID_PREFIXES = ("manual:", "summ:")
-
-#: 出来事を特定するキー: (日本時間の日付, 種類, 資産)
-EventKey = tuple[str, str, str]
 
 
 def is_lending_history(headers: list[str]) -> bool:
@@ -101,88 +89,8 @@ def is_pbr_history(headers: list[str]) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# 別経路のデータとの突き合わせ
-# ---------------------------------------------------------------------------
-
-def event_key(tx: CanonicalTx) -> EventKey | None:
-    """取引が表す出来事のキー。突き合わせの対象外なら None。
-
-    別経路の PBR データは日付しか持たず、その日付を UTC の 0 時に置いている。
-    この形式は日本時間の時刻を UTC に直してあるので、日本時間に戻して日付を取る。
-    """
-    if tx.id.startswith(_FOREIGN_ID_PREFIXES):
-        return None
-    if tx.id.startswith(HISTORY_ID_PREFIX):
-        if (tx.raw or {}).get("取引区分") == _MIGRATION:
-            # 移行時に引き継いだ利息は、別経路のどのデータにも無い。同じ日の
-            # 旧システムの利確利息を、これと同じものとみなしてはいけない。
-            return None
-        day = tx.timestamp.astimezone(_JST).date()
-    else:
-        day = tx.timestamp.date()
-
-    if tx.type == TxType.DEPOSIT:
-        kind, asset = "deposit", tx.received_asset
-    elif tx.type == TxType.WITHDRAW:
-        kind, asset = "withdraw", tx.sent_asset
-    elif tx.type == TxType.REWARD:
-        kind = "grant" if tx.label == "admin_grant" else "interest"
-        asset = tx.received_asset
-    else:
-        return None
-    return day.isoformat(), kind, _asset(asset or "")
-
-
-def history_event_keys(ledger: Ledger, sources: tuple[str, ...]) -> set[EventKey]:
-    """台帳にある、この形式で取り込んだ出来事のキー。"""
-    keys: set[EventKey] = set()
-    for source in sources:
-        if ledger.id_prefix_time_range(source, HISTORY_ID_PREFIX) is None:
-            continue
-        for tx in ledger.all(source=source, limit=None):
-            if tx.id.startswith(HISTORY_ID_PREFIX):
-                key = event_key(tx)
-                if key is not None:
-                    keys.add(key)
-    return keys
-
-
-def linked_sources(source_id: str) -> tuple[str, ...]:
-    """同じ PBR 口座のデータが入りうるソース。
-
-    クローラー同期が同じ口座として扱う "pbr" と "pbr_crawl" は互いに突き合わせる。
-    別名のソースは別の口座かもしれないので、そのソースの中だけで突き合わせる。
-    """
-    # pbr_crawl はこのモジュールを読み込むので、循環を避けてここで import する
-    from .pbr_crawl import LEGACY_SOURCES, SOURCE_ID
-
-    linked = (*LEGACY_SOURCES, SOURCE_ID)
-    return linked if source_id in linked else (source_id,)
-
-
-def skip_covered_by_history(
-    adapter: CsvSourceAdapter, txs: list[CanonicalTx], ledger: Ledger,
-) -> list[CanonicalTx]:
-    """公式の取引履歴で取り込み済みの出来事を落とす（旧形式の CSV 用）。"""
-    covered = history_event_keys(ledger, linked_sources(adapter.source_id))
-    if not covered:
-        return txs
-    kept: list[CanonicalTx] = []
-    for tx in txs:
-        if event_key(tx) in covered:
-            adapter._skip("official_history_exists")
-        else:
-            kept.append(tx)
-    return kept
-
-
-# ---------------------------------------------------------------------------
 # 値の解釈
 # ---------------------------------------------------------------------------
-
-def _asset(name: str) -> str:
-    return _NETWORK_SUFFIX.sub("", name.strip()).upper()
-
 
 def _parse_ts(value: str) -> datetime:
     return datetime.strptime(value, _DATE_FMT).replace(tzinfo=_JST).astimezone(timezone.utc)
@@ -239,13 +147,10 @@ class PbrHistoryCsvSource(CsvSourceAdapter):
         """同じ出来事を別経路で取り込み済みなら、この CSV の内容に置き換える。"""
         txs = super().reconcile(txs, ledger)
         keys = {event_key(t) for t in txs} - {None}
-        for source in linked_sources(self.source_id):
-            for old in ledger.all(source=source, limit=None):
-                if old.id.startswith(HISTORY_ID_PREFIX):
-                    continue
-                if event_key(old) in keys:
-                    ledger.delete_by_id(old.id)
-                    self.replaced += 1
+        for old in linked_txs(ledger, self.source_id):
+            if not is_history(old) and event_key(old) in keys:
+                ledger.delete_by_id(old.id)
+                self.replaced += 1
         return txs
 
     def _make_id(self, *parts: str) -> str:
@@ -265,7 +170,7 @@ class PbrHistoryCsvSource(CsvSourceAdapter):
                     self._skip("migration_principal")
                 if planned != _ZERO:
                     day = ts.astimezone(_JST).date().isoformat()
-                    groups.setdefault((day, kind, _asset(row["通貨名"])), []).append(
+                    groups.setdefault((day, kind, asset_name(row["通貨名"])), []).append(
                         (ts, row, planned))
             elif kind == "貸出":
                 self._skip("internal_move")
@@ -318,7 +223,7 @@ class PbrHistoryCsvSource(CsvSourceAdapter):
         fees: dict[tuple[datetime, str], list[tuple[dict[str, str], Decimal]]] = {}
         others: list[tuple[datetime, dict[str, str], str, Decimal]] = []
         for ts, row in rows:
-            asset = _asset(row["通貨名"])
+            asset = asset_name(row["通貨名"])
             amount = _amount(row["残高差分数量"])
             if amount == _ZERO:
                 continue

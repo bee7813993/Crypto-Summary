@@ -30,3 +30,26 @@ def _isolate_price_caches(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ph, "_hist_cache_path", lambda: tmp_path / "_pricehist.json")
     monkeypatch.setattr(pr, "_cache_path", lambda: tmp_path / "_prices.json")
+
+
+@pytest.fixture
+def pbr_today(monkeypatch):
+    """PBR のクローラー同期が見る「今日」を固定する（既定 2026-12-25）。
+
+    同期は当年かどうかで旧形式データの扱いを変えるので、実行した年によって
+    結果が変わらないようにする。別の日で試すときは pbr_today(年, 月, 日)。
+    """
+    from datetime import date
+
+    from crypto_summary.sources.jp import pbr_crawl
+
+    def pin(year: int, month: int = 1, day: int = 1) -> None:
+        class _Pinned(date):
+            @classmethod
+            def today(cls):
+                return cls(year, month, day)
+
+        monkeypatch.setattr(pbr_crawl, "_date", _Pinned)
+
+    pin(2026, 12, 25)
+    return pin

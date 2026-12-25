@@ -10,7 +10,7 @@
 import json
 import os
 import time
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -26,7 +26,8 @@ from crypto_summary.sources.jp.pbr_crawl import (
     VIEWER_TRANSFERS_NAME,
     sync_pbr_crawl,
 )
-from crypto_summary.sources.jp.pbr_history import HISTORY_ID_PREFIX, PbrHistoryCsvSource
+from crypto_summary.sources.jp.pbr_events import HISTORY_ID_PREFIX
+from crypto_summary.sources.jp.pbr_history import PbrHistoryCsvSource
 
 _LENDING_HEADER = (
     "取引日時,レンディングID,レンディングプラン,取引区分,通貨名,元本数量,予定利息数量,"
@@ -38,8 +39,9 @@ _WALLET_HEADER = (
     "参考レート (円),参考円換算額 (数量),参考円換算額 (損益),備考"
 )
 
-# クローラー同期は「当年」だけ pbr を掃除するので、日付は実行時の年に合わせる
-_Y = date.today().year
+# クローラー同期は「当年」だけ pbr を掃除するので、同期が見る今日も固定する
+pytestmark = pytest.mark.usefixtures("pbr_today")
+_Y = 2026
 
 
 def _lend(when: str, contract: str, kind: str, asset: str,

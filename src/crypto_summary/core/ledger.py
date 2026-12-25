@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -473,35 +474,6 @@ class Ledger:
             return None
         return datetime.fromisoformat(lo), datetime.fromisoformat(hi)
 
-    def years_with_source(
-        self, sources: list[str], *, ignore_prefixes: tuple[str, ...] = (),
-    ) -> set[int]:
-        """指定ソースの取引が存在する年の集合を返す。
-
-        「この年はすでに取り込み済みか」を判定して、別経路からの二重取り込みを
-        避けるために使う。ignore_prefixes に挙げた接頭辞で始まる id の取引は、
-        あってもその年を取り込み済みとはみなさない（年の一部しか持たないデータ用）。
-        """
-        if not sources:
-            return set()
-        clause = f"source IN ({','.join('?' for _ in sources)})"
-        params = list(sources)
-        for prefix in ignore_prefixes:
-            clause += " AND id NOT LIKE ?"
-            params.append(prefix + "%")
-        rows = self._conn.execute(
-            f"SELECT DISTINCT substr(timestamp, 1, 4) FROM transactions "
-            f"WHERE {clause}",
-            params,
-        ).fetchall()
-        years: set[int] = set()
-        for (year,) in rows:
-            try:
-                years.add(int(year))
-            except (TypeError, ValueError):
-                continue
-        return years
-
     def delete_by_source_window(
         self, sources: list[str], start: datetime, end_exclusive: datetime,
         *, keep_manual: bool = True, keep_prefixes: tuple[str, ...] = (),
@@ -539,6 +511,7 @@ class Ledger:
         prune_batch_source: str | None = None,
         keep_manual: bool = True,
         keep_prefixes: tuple[str, ...] = (),
+        delete_ids: Iterable[str] = (),
     ) -> dict[str, int]:
         """期間削除 → 再投入を単一トランザクションで行う。
 
@@ -551,6 +524,7 @@ class Ledger:
         インラインで使う。途中で失敗した場合は削除も含めて全て巻き戻す。
         集計から外した取引（excluded_transactions）は upsert() と同じく入れない。
         keep_prefixes に挙げた接頭辞で始まる id の取引は期間内でも消さない。
+        delete_ids の取引は期間によらず消す（再投入する取引に置き換わるもの）。
         """
         excluded = self.excluded_ids()
         if excluded:
@@ -563,6 +537,11 @@ class Ledger:
                     keep_manual=keep_manual, keep_prefixes=keep_prefixes,
                     commit=False,
                 )
+            for tx_id in delete_ids:
+                cur = self._conn.execute("DELETE FROM transactions WHERE id=?", (tx_id,))
+                self._conn.execute("DELETE FROM exports WHERE tx_id=?", (tx_id,))
+                self._conn.execute("DELETE FROM batch_txs WHERE tx_id=?", (tx_id,))
+                deleted += cur.rowcount
             if prune_batch_source:
                 # 洗い替えで無効になった過去バッチを消す（毎回1件に保つ）。
                 self._conn.execute(

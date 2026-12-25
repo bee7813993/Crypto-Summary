@@ -3,9 +3,9 @@
 列構成:
   日付, 通貨種別, 区分, 数量, 備考
 
-このファイルが PBR 口座への入金・出金の唯一の情報源（全期間）。
-日次レポート (pbr_lending) は利確利息のみを担当し、元本は一切扱わない。
-日付による分岐は存在しない（旧システム／新システムで扱いを変えない）。
+PBR 口座への入金・出金の記録（全期間）。読み取り方は日付によらず同じ。
+同じ出来事が日次レポート・取引履歴・クローラーにもある場合に、どれを正とするかは
+pbr_events が決める（旧システムの入金は、日次レポートの貸出数量よりこちらが優先）。
 
 区分の取り扱い:
   入庫           : DEPOSIT（PBR への入金）
@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING
 
 from ...core.models import CanonicalTx, TxType
 from ..base import CsvSourceAdapter, read_csv_text
-from .pbr_history import skip_covered_by_history
+from .pbr_events import reconcile_transfers
 
 if TYPE_CHECKING:
     from ...core.ledger import Ledger
@@ -103,8 +103,7 @@ class PbrTransfersCsvSource(CsvSourceAdapter):
         return txs
 
     def reconcile(self, txs: list[CanonicalTx], ledger: Ledger) -> list[CanonicalTx]:
-        # 公式の取引履歴 (pbr_history) で取り込み済みの出来事は、そちらを正とする
-        return skip_covered_by_history(self, super().reconcile(txs, ledger), ledger)
+        return reconcile_transfers(self, super().reconcile(txs, ledger), ledger)
 
     def _parse_row(
         self, fields: list[str], headers: list[str]

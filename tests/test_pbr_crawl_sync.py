@@ -35,6 +35,8 @@ from crypto_summary.sources.jp.pbr_crawl import (
     sync_state_path,
 )
 
+pytestmark = pytest.mark.usefixtures("pbr_today")
+
 
 # ---- フィクスチャ ----
 
@@ -151,6 +153,18 @@ def _tx(day: str, source: str, label: str = "daily_interest",
         received_asset="BTC",
         received_amount=Decimal("0.5"),
         label=label,
+    )
+
+
+def _deposit(day: str, source: str, asset: str, amount: str) -> CanonicalTx:
+    return CanonicalTx(
+        id=CanonicalTx.make_id(source, f"入庫|{day}|{asset}|{amount}"),
+        source=source,
+        timestamp=datetime.fromisoformat(day).replace(tzinfo=timezone.utc),
+        type=TxType.DEPOSIT,
+        received_asset=asset,
+        received_amount=Decimal(amount),
+        label="pbr_deposit",
     )
 
 
@@ -328,7 +342,7 @@ def test_past_year_sync_keeps_official_rows(crawl_dir, db_path):
     """過去年の同期では公式CSV由来（pbr）に触れない。
 
     年次パージ → 公式CSV取り込み のあとに古いクロール結果を同期しても、
-    公式データを失わないための保護。
+    公式データを失わないための保護。同じ日の利息はクロール側を記録しない。
     """
     _write_artifact(
         crawl_dir,
@@ -344,7 +358,8 @@ def test_past_year_sync_keeps_official_rows(crawl_dir, db_path):
     result = sync_pbr_crawl(db_path, crawl_dir)
 
     assert "pbr" not in result["deleted"]
-    assert _sources(db_path) == {"pbr": 1, "pbr_crawl": 3}
+    assert result["skip_reasons"]["official_import_exists:2020"] == 1
+    assert _sources(db_path) == {"pbr": 1, "pbr_crawl": 2}
 
 
 # ---- ビューアの手動インポート（過年度の公式データ） ----
@@ -418,16 +433,31 @@ def test_viewer_rows_inside_crawl_window_are_ignored(crawl_dir, db_path):
         ledger.close()
 
 
-def test_official_import_year_is_not_read_from_viewer(crawl_dir, db_path):
-    """公式 CSV を直接取り込み済みの年は、ビューア側から二重に読まない。"""
+def test_directly_imported_events_are_not_read_from_viewer(crawl_dir, db_path):
+    """直接取り込み済みの出来事は、ビューア側から二重に読まない。"""
     _write_viewer_transfers(crawl_dir, _OLD_DEPOSITS)
-    _seed(db_path, _tx("2025-09-29", "pbr", "pbr_deposit"))   # 公式CSV由来
+    _seed(db_path, _deposit("2025-09-29", "pbr", "BTC", "0.1"))   # 公式CSV由来
 
     result = sync_pbr_crawl(db_path, crawl_dir)
 
     assert result["skip_reasons"].get("official_import_exists:2025") == 1
     assert result["parsed_viewer"] == 1       # 2026-01-13 の USDC だけ
     assert _sources(db_path) == {"pbr": 1, "pbr_crawl": 4}
+
+
+def test_partial_direct_import_does_not_hide_the_rest_of_the_year(crawl_dir, db_path):
+    """回帰: 同じ年に pbr の取引が 1 件あるだけで、その年のビューア分が全部消えていた。"""
+    _write_viewer_transfers(crawl_dir, _OLD_DEPOSITS)
+    sync_pbr_crawl(db_path, crawl_dir)
+    _seed(db_path, _tx("2026-02-17", "pbr", "premium_migration_interest"))
+
+    sync_pbr_crawl(db_path, crawl_dir)
+
+    ledger = Ledger(db_path)
+    try:
+        assert ledger.balances(source="pbr_crawl")["USDC"] == Decimal("3000")
+    finally:
+        ledger.close()
 
 
 def test_official_import_year_rows_survive_sync(crawl_dir, db_path):
