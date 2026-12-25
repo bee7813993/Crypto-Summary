@@ -252,12 +252,18 @@ def reconcile_crawl(
 # 旧形式の CSV を取り込むときの突き合わせ
 # ---------------------------------------------------------------------------
 
-def _drop(adapter: CsvSourceAdapter, txs: list[CanonicalTx], reasons: dict[str, str],
-          ) -> list[CanonicalTx]:
-    """reasons（ID → 理由）に載っている取引をスキップとして数えて除く。"""
+def _drop(adapter: CsvSourceAdapter, ledger: Ledger, txs: list[CanonicalTx],
+          reasons: dict[str, str]) -> list[CanonicalTx]:
+    """reasons（ID → 理由）に載っている取引をスキップとして数えて除く。
+
+    以前の取り込みで記録済みなら台帳からも取り除く。取り込んだ後に正確な入金を
+    手動で追加した場合など、入れ直したときに初めて不要と分かることがある。
+    """
     for tx in txs:
         if tx.id in reasons:
             adapter._skip(reasons[tx.id])
+            if ledger.delete_by_id(tx.id):
+                adapter.replaced += 1
     return [t for t in txs if t.id not in reasons]
 
 
@@ -303,7 +309,7 @@ def reconcile_daily_report(
                  if is_lending_deposit(t) and (tx_day(t), t.received_asset) in lent)
 
     _replace(adapter, ledger, stale)
-    return _drop(adapter, txs, drop)
+    return _drop(adapter, ledger, txs, drop)
 
 
 def reconcile_transfers(
@@ -322,7 +328,7 @@ def reconcile_transfers(
             drop[tx.id] = "official_history_exists"
         elif key in daily and is_old_system(key[0]):
             drop[tx.id] = "daily_report_exists"
-    txs = _drop(adapter, txs, drop)
+    txs = _drop(adapter, ledger, txs, drop)
 
     keys = {event_key(t) for t in txs} - {None}
     stale = [

@@ -216,6 +216,17 @@ def test_manual_deposit_counts_as_a_record(files, db_path):
     assert usdc == ["manual:1"]
 
 
+def test_reimport_after_adding_the_real_deposit_removes_the_lending(files, db_path):
+    """正確な入金日を後から手動で足して入れ直すと、貸出から補った入金は消える。"""
+    import_file(db_path, "pbr", "pbr", files["daily"])
+    _seed(db_path, "manual:1", "2025-12-30", "BTC", "0.5")
+    result = import_file(db_path, "pbr", "pbr", files["daily"])
+    assert (result.replaced, result.skip_reasons) == (1, {"deposit_already_recorded": 1})
+    deposits = [t.id for t in _all(db_path)
+                if t.type == TxType.DEPOSIT and t.received_asset == "BTC"]
+    assert deposits == ["manual:1"]
+
+
 def test_nearby_deposit_of_another_amount_is_not_doubled(files, db_path):
     """入金の記録があるのに金額が違うときは足さず、件数で知らせる。"""
     _seed(db_path, "x", "2026-01-12", "USDC", "299")
