@@ -1,8 +1,7 @@
 """Syncthing REST API クライアント（ファイル同期のペアリング用）
 
-PBR Lending のクロール結果は、クローラーを動かす機械から Crypto-Summary へ
-ファイル同期で運ぶ。その同期相手の登録を、Syncthing の GUI を触らずに
-アプリの画面から済ませるための薄いクライアント。
+取り込みフォルダへ、別の機械から取引履歴ファイルを運ぶ。その同期相手の登録を、
+Syncthing の GUI を触らずにアプリの画面から済ませるための薄いクライアント。
 
 Syncthing の繋ぎ方:
   1. 双方が相手のデバイス ID を登録する（片方だけでは繋がらない）。
@@ -27,19 +26,9 @@ URL_ENV = "SYNCTHING_URL"
 API_KEY_ENV = "SYNCTHING_API_KEY"
 DEFAULT_URL = "http://127.0.0.1:8384"
 
-#: 同期フォルダのパスを *Syncthing から見た形* で上書きする。
-#: Syncthing を別コンテナで動かすとマウント位置が違うことがあり、
-#: アプリ側の PBR_CRAWL_DIR をそのまま渡すと存在しないパスになる。
-#: 未設定なら PBR_CRAWL_DIR と同じ（同じ場所に見えている構成）とみなす。
-FOLDER_PATH_ENV = "SYNCTHING_FOLDER_PATH"
-
-#: 同期に使うフォルダ ID。両側で同じ値を使う必要がある。
-#: 名前ではなく ID で結び付くので、固定値にしておくと設定が噛み合う。
-FOLDER_ID = "pbr-lending-outputs"
-FOLDER_LABEL = "PBR Lending outputs"
-
-#: 取り込みフォルダ（inbox）用。シングルユーザーは固定 ID、マルチユーザーは
-#: 利用者の入口名ごとに 1 フォルダ（cs-inbox-<name>）。受信のみ・除外設定なし。
+#: 同期に使うフォルダ ID。両側で同じ値を使う必要がある。名前ではなく ID で結び付く。
+#: シングルユーザーは固定、マルチユーザーは利用者の入口名ごとに 1 フォルダ
+#: （cs-inbox-<name>）。受信のみ。
 INBOX_FOLDER_ID = "crypto-summary-inbox"
 INBOX_FOLDER_LABEL = "Crypto-Summary inbox"
 
@@ -51,15 +40,6 @@ def inbox_folder_id(inbox_name: str | None) -> str:
 def inbox_folder_label(inbox_name: str | None) -> str:
     return f"{INBOX_FOLDER_LABEL} ({inbox_name})" if inbox_name else INBOX_FOLDER_LABEL
 
-#: 取り込みに使うファイルだけを同期する除外設定（送信側に入れる）。
-#: captures/ は生のスクレイピング結果で容量が大きく、取り込みには使わない。
-SEND_IGNORE_PATTERNS: tuple[str, ...] = (
-    "!pbrlending_crawled.latest.json",
-    "!last_crawl.json",
-    "!viewer_transfers.json",
-    "!viewer_ledger.json",
-    "*",
-)
 
 _TIMEOUT = 10
 
@@ -78,15 +58,6 @@ class SyncthingError(Exception):
 
 def is_configured() -> bool:
     return bool(os.environ.get(API_KEY_ENV, "").strip())
-
-
-def folder_path(local_path: str) -> str:
-    """同期フォルダのパスを Syncthing から見た形で返す。
-
-    Syncthing が別コンテナのときは、こちらの取り込み先とマウント位置が
-    違うことがある。その場合は環境変数で上書きする。
-    """
-    return os.environ.get(FOLDER_PATH_ENV, "").strip() or local_path
 
 
 def _base_url() -> str:
@@ -157,14 +128,14 @@ def connections() -> dict:
     return dict(_request("GET", "/rest/system/connections") or {})
 
 
-def folder_status(folder_id: str = FOLDER_ID) -> dict:
+def folder_status(folder_id: str) -> dict:
     """同期フォルダの状態。デバイスが繋がっていても、フォルダが空振りして
     いることがある（典型はパスの指定違い）ので、件数まで見えるようにする。"""
     return dict(_request(
         "GET", "/rest/db/status", params={"folder": folder_id}) or {})
 
 
-def folder_errors(folder_id: str = FOLDER_ID) -> list[dict]:
+def folder_errors(folder_id: str) -> list[dict]:
     """同期フォルダのエラー一覧（無ければ空）。"""
     data = _request(
         "GET", "/rest/folder/errors", params={"folder": folder_id}) or {}
@@ -219,11 +190,11 @@ def add_device(device_id: str, name: str) -> dict:
 
 def ensure_folder(
     path: str, folder_type: str, share_with: list[str], *,
-    folder_id: str = FOLDER_ID, label: str = FOLDER_LABEL,
+    folder_id: str, label: str,
 ) -> dict:
     """同期フォルダを用意し、相手と共有する。
 
-    folder_type: "sendonly"（クローラー側）/ "receiveonly"（アプリ側）
+    folder_type: "receiveonly"（アプリ側。読むだけなので受信のみ）など
     既にあれば共有先の追加だけ行い、パスや種別は変えない
     （利用者が意図して変えている可能性があるため）。
     """
@@ -252,14 +223,6 @@ def ensure_folder(
     return folder
 
 
-def set_ignores(patterns: list[str], *, folder_id: str = FOLDER_ID) -> None:
-    """同期フォルダの除外設定を書く（送信側で使う）。"""
-    _request(
-        "POST", "/rest/db/ignores", params={"folder": folder_id},
-        json={"ignore": list(patterns)},
-    )
-
-
 def dismiss_pending_device(device_id: str) -> None:
     """承認待ちの相手を却下する。"""
     _request(
@@ -274,8 +237,7 @@ def dismiss_pending_device(device_id: str) -> None:
 
 def pair(
     device_id: str, name: str, *, path: str, folder_type: str,
-    ignores: list[str] | None = None,
-    folder_id: str = FOLDER_ID, label: str = FOLDER_LABEL,
+    folder_id: str, label: str,
 ) -> dict:
     """相手を登録し、同期フォルダを用意して共有する。
 
@@ -286,8 +248,6 @@ def pair(
     add_device(device_id, name)
     folder = ensure_folder(path, folder_type, [device_id],
                            folder_id=folder_id, label=label)
-    if ignores:
-        set_ignores(ignores, folder_id=folder_id)
     return {
         "device_id": device_id,
         "folder_id": folder_id,
@@ -297,7 +257,7 @@ def pair(
 
 
 def overview(
-    path: str, folder_type: str, *, folder_id: str = FOLDER_ID,
+    path: str, folder_type: str, *, folder_id: str,
 ) -> dict:
     """画面表示用の状態をまとめて返す。
 

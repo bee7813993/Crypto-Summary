@@ -5,11 +5,8 @@
 - 旧システムから引き継いだ未受取の利息を欠落させない（元本は記録しない）
 - 出庫手数料を出庫にまとめる。通貨名のネットワーク名を落とす。JST → UTC
 - 2 ファイルを取り込むと、貸出中の残高 + ウォレット残高が再現する
-- クローラー同期・旧形式の CSV と、どの順で取り込んでも二重にも欠落もしない
+- 旧形式の CSV や以前のクローラー由来のデータがあっても、二重にも欠落もしない
 """
-import json
-import os
-import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -20,12 +17,6 @@ from crypto_summary.core.importer import import_file
 from crypto_summary.core.ledger import Ledger
 from crypto_summary.core.models import CanonicalTx, TxType
 from crypto_summary.sources.jp.pbr_auto import PbrAutoCsvSource
-from crypto_summary.sources.jp.pbr_crawl import (
-    ARTIFACT_NAME,
-    MARKER_NAME,
-    VIEWER_TRANSFERS_NAME,
-    sync_pbr_crawl,
-)
 from crypto_summary.sources.jp.pbr_events import HISTORY_ID_PREFIX
 from crypto_summary.sources.jp.pbr_history import PbrHistoryCsvSource
 
@@ -39,8 +30,6 @@ _WALLET_HEADER = (
     "参考レート (円),参考円換算額 (数量),参考円換算額 (損益),備考"
 )
 
-# クローラー同期は「当年」だけ pbr を掃除するので、同期が見る今日も固定する
-pytestmark = pytest.mark.usefixtures("pbr_today")
 _Y = 2026
 
 
@@ -305,52 +294,32 @@ def test_other_account_and_manual_rows_are_untouched(lending_csv, db_path):
     assert "y" in ids and "x" not in ids
 
 
-# ---- クローラー同期との突き合わせ ----
+# ---- 以前のクローラー由来のデータ（ソース pbr_crawl）の置き換え ----
 
-@pytest.fixture
-def crawl_dir(tmp_path: Path) -> Path:
-    """同じ期間をクロールした結果。移行前の入庫はビューア側にだけある。"""
-    d = tmp_path / "outputs"
-    d.mkdir()
-    files = {
-        ARTIFACT_NAME: {
-            "end_date": f"{_Y}-03-05",
-            "daily_ranges": [
-                {"date_from": f"{_Y}-03-03", "date_to": f"{_Y}-03-04",
-                 "currency": "BTC", "daily_expected_interest": "0.01"},
-                {"date_from": f"{_Y}-03-05", "date_to": f"{_Y}-03-05",
-                 "currency": "BTC", "daily_expected_interest": "0.02"},
-            ],
-            "wallet_events": [{"date": f"{_Y}-03-05", "currency": "BTC",
-                               "type": "返還利息", "amount": "0.01"}],
-            "transfer_events": [
-                {"date": f"{_Y}-03-04", "currency": "BTC", "type": "入庫", "amount": "2"},
-                {"date": f"{_Y}-03-05", "currency": "BTC", "type": "出庫", "amount": "-0.5"},
-            ],
-            "balance_snapshots": [{"date": f"{_Y}-03-05", "currency": "BTC",
-                                   "amount": str(_FINAL), "accrued_interest": "0.52"}],
-        },
-        MARKER_NAME: {"runId": "r1", "phase": "done", "failedCurrencies": []},
-        VIEWER_TRANSFERS_NAME: {"version": 2, "rows": [
-            {"日付": f"{_Y}-01-10", "通貨種別": "BTC", "区分": "入庫", "数量": "1"}]},
-    }
-    old = time.time() - 3600
-    for name, data in files.items():
-        path = d / name
-        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        os.utime(path, (old, old))
-    return d
+def _crawled(day: str, kind: TxType, label: str, amount: str) -> CanonicalTx:
+    """廃止したクローラー連携が書いていた形の取引（日付だけを持ち、UTC の 0 時に置く）。"""
+    asset, value = (("sent_asset", "sent_amount") if kind is TxType.WITHDRAW
+                    else ("received_asset", "received_amount"))
+    return CanonicalTx(
+        id=CanonicalTx.make_id("pbr_crawl", f"{day}|{label}|{amount}"),
+        source="pbr_crawl", type=kind, label=label,
+        timestamp=datetime.fromisoformat(f"{_Y}-{day}").replace(tzinfo=timezone.utc),
+        **{asset: "BTC", value: Decimal(amount)})
 
 
-def _history_ids(db_path: Path) -> set[str]:
-    return {t.id for t in _all(db_path) if t.id.startswith(HISTORY_ID_PREFIX)}
-
-
-def test_history_replaces_crawled_rows_file_by_file(
-    lending_csv, wallet_csv, crawl_dir, db_path,
-):
-    sync_pbr_crawl(db_path, crawl_dir)
-    # クロールだけでは、移行時に引き継いだ利息 0.5 が欠けている
+def test_history_replaces_crawled_rows_file_by_file(lending_csv, wallet_csv, db_path):
+    ledger = Ledger(db_path)
+    ledger.upsert_many([
+        _crawled("01-10", TxType.DEPOSIT, "pbr_deposit", "1"),        # 移行前: 残る
+        _crawled("03-03", TxType.REWARD, "daily_interest", "0.01"),
+        _crawled("03-04", TxType.REWARD, "daily_interest", "0.01"),
+        _crawled("03-05", TxType.REWARD, "daily_interest", "0.02"),
+        _crawled("03-05", TxType.REWARD, "return_interest", "0.01"),
+        _crawled("03-04", TxType.DEPOSIT, "pbr_deposit", "2"),
+        _crawled("03-05", TxType.WITHDRAW, "pbr_withdrawal", "0.5"),
+    ])
+    ledger.close()
+    # クロールでは、移行時に引き継いだ利息 0.5 が欠けていた
     assert _balance(db_path) == _FINAL - Decimal("0.5")
 
     # 貸出の履歴だけを入れた時点で、入出金まで消えてはいけない
@@ -358,59 +327,4 @@ def test_history_replaces_crawled_rows_file_by_file(
     assert _balance(db_path) == _FINAL
     assert import_file(db_path, "pbr", "pbr", wallet_csv).replaced == 2
     assert _balance(db_path) == _FINAL
-
-
-@pytest.mark.parametrize("sync_first", [True, False])
-def test_crawl_sync_keeps_history_and_old_system_rows(
-    lending_csv, wallet_csv, crawl_dir, db_path, sync_first,
-):
-    """当年の公式データを同期が消さない。移行前のビューア分も読み飛ばさない。"""
-    if sync_first:
-        sync_pbr_crawl(db_path, crawl_dir)
-    for path in (lending_csv, wallet_csv):
-        import_file(db_path, "pbr", "pbr", path)
-    official = _history_ids(db_path)
-
-    for _ in range(2):
-        result = sync_pbr_crawl(db_path, crawl_dir)
-        assert _history_ids(db_path) == official
-        assert "pbr" not in result["deleted"]
-        assert result["parsed"] == result["parsed_viewer"] == 1   # 1/10 の入庫だけ
-        assert result["skip_reasons"]["official_history_exists"] == 6
-        assert [(r["status"], r["drift"]) for r in result["reconciliation"]] == [("ok", "0")]
-        assert _balance(db_path) == _FINAL
-
-
-def test_crawl_fills_what_history_does_not_cover(lending_csv, crawl_dir, db_path):
-    """公式側に無い出来事（ここでは入出金）はクロール結果で補う。"""
-    import_file(db_path, "pbr", "pbr", lending_csv)
-    sync_pbr_crawl(db_path, crawl_dir)
-    assert _balance(db_path) == _FINAL
-
-
-def test_reconciliation_ignores_history_after_the_snapshot(
-    wallet_csv, crawl_dir, db_path, tmp_path,
-):
-    """クロールより後の日まである公式データで、残高照合が要確認にならない。"""
-    longer = _write(tmp_path / "longer.csv", _LENDING_HEADER, [
-        *_LENDING, _lend("03/06 00:00:01", "1", "利息", "BTC", "0", "0.01")])
-    for path in (longer, wallet_csv):
-        import_file(db_path, "pbr", "pbr", path)
-    result = sync_pbr_crawl(db_path, crawl_dir)
-    assert result["reconciliation"][0]["status"] == "ok"
-    assert _balance(db_path) == _FINAL + Decimal("0.01")
-
-
-def test_deleting_history_batches_then_syncing_restores_crawl(
-    lending_csv, wallet_csv, crawl_dir, db_path,
-):
-    sync_pbr_crawl(db_path, crawl_dir)
-    crawled = {t.id for t in _all(db_path)}
-    batches = [import_file(db_path, "pbr", "pbr", p).batch_id
-               for p in (lending_csv, wallet_csv)]
-    ledger = Ledger(db_path)
-    for batch in batches:
-        ledger.delete_import_batch(batch)
-    ledger.close()
-    sync_pbr_crawl(db_path, crawl_dir)
-    assert {t.id for t in _all(db_path)} == crawled
+    assert [t.label for t in _all(db_path) if t.source == "pbr_crawl"] == ["pbr_deposit"]

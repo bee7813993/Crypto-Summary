@@ -6,7 +6,8 @@ PBR のデータは次の経路から入る。同じ出来事が複数の経路�
   取引履歴    : 新システムの公式エクスポート lending / wallet (pbr_history)
   日次レポート : 旧システムの公式エクスポート (pbr_lending)
   入出金履歴   : 旧形式・手作りの CSV (pbr_transfers)
-  クローラー   : 新システムの当年分 + クローラー画面への手動インポート分 (pbr_crawl)
+  クローラー   : 廃止した連携で以前に取り込んだデータ（ソース pbr_crawl）。新しく
+                入ることはないが、台帳に残っていれば公式の CSV で置き換える。
 
 2026-03-02 のシステム移行で「何がどこに載るか」が変わるので、どの経路を正と
 するかも変わる。年やファイルの有無では決めず、出来事（日付・種類・資産）ごとに
@@ -23,8 +24,8 @@ PBR のデータは次の経路から入る。同じ出来事が複数の経路�
   他の経路があればそちらを使う。
 
 入出金:
-  旧システムの入金は、日次レポートの「貸出数量」そのもの。手作りの CSV や
-  クローラー画面にも同じ入金があれば、日次レポートの方に置き換える。日付が数日
+  旧システムの入金は、日次レポートの「貸出数量」そのもの。手作りの CSV
+  などに同じ入金があれば、日次レポートの方に置き換える。日付が数日
   違うことがあるので（実例: 手作り CSV の年末の入金が、レポートでは 4 日後）、
   日付の近さと金額で対応付ける（match_deposits）。
   手動で追加した取引は消さない。同じ入金が手動で追加してあれば、二重にならない
@@ -35,7 +36,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta, timezone
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -48,14 +49,14 @@ if TYPE_CHECKING:
 #: 旧システムの最後の日。この日にシステム移行があり、翌日から新システムの利息が付く。
 OLD_SYSTEM_LAST_DAY = date(2026, 3, 2)
 
-#: 取引履歴 (pbr_history) の取引の ID に付ける接頭辞。別経路のデータと見分け、
-#: クローラー同期の洗い替えで消さないために使う（SUMM の "summ:" と同じ仕組み）。
+#: 取引履歴 (pbr_history) の取引の ID に付ける接頭辞。別経路のデータと見分けるために
+#: 使う（SUMM の "summ:" と同じ仕組み）。
 HISTORY_ID_PREFIX = "pbrh:"
 
 #: 日次レポートの「貸出数量」から作った入金の ID に付ける接頭辞。
 LENDING_DEPOSIT_ID_PREFIX = "pbrd:"
 
-#: クローラー同期が書き込むソース
+#: 廃止したクローラー連携が書き込んでいたソース
 CRAWL_SOURCE = "pbr_crawl"
 
 #: 同じ PBR 口座のデータが入るソース（取り込み時の既定のソース ID）。
@@ -184,66 +185,6 @@ def match_deposits(
 
 
 # ---------------------------------------------------------------------------
-# クローラー同期の突き合わせ
-# ---------------------------------------------------------------------------
-
-def reconcile_crawl(
-    crawl_txs: list[CanonicalTx], viewer_txs: list[CanonicalTx],
-    booked: list[CanonicalTx], *, legacy_replaced_from: datetime | None,
-) -> tuple[dict[str, str], list[CanonicalTx]]:
-    """これから同期する取引を、台帳にある他の経路のデータと突き合わせる。
-
-    booked は台帳にある同じ口座の取引。legacy_replaced_from は、この時刻以降の
-    クロール期間の旧形式データを呼び出し側が洗い替えるという指定（None なら
-    洗い替えない）。洗い替える範囲ではクロール結果が、それ以外では直接取り込んだ
-    データが優先する。
-
-    戻り値: (記録しない取引の ID → 理由, 台帳から取り除く取引)。
-    """
-    history = {event_key(t) for t in booked if is_history(t)} - {None}
-    imported = [t for t in booked if t.source != CRAWL_SOURCE and not is_history(t)]
-    # 新システムの期間の日次レポートは利確した分しか持たず、クロール結果に譲る
-    partial = [t for t in imported
-               if _is_daily_report(t) and not is_old_system(tx_day(t))]
-    partial_ids = {t.id for t in partial}
-    direct = {day_kind_asset(t) for t in imported if t.id not in partial_ids} - {None}
-
-    superseded: dict[str, str] = {}
-    for txs, crawled in ((crawl_txs, True), (viewer_txs, False)):
-        for tx in txs:
-            key = event_key(tx)
-            crawl_wins = (crawled and legacy_replaced_from is not None
-                          and tx.timestamp >= legacy_replaced_from)
-            if key in history:
-                superseded[tx.id] = "official_history_exists"
-            elif key in direct and not crawl_wins:
-                superseded[tx.id] = f"official_import_exists:{tx_day(tx).year}"
-
-    # 同じ入金でも日付が数日ずれていることがある
-    def left() -> list[CanonicalTx]:
-        return [t for t in viewer_txs if t.id not in superseded
-                and t.type == TxType.DEPOSIT and is_old_system(tx_day(t))]
-
-    def supersede(deposits: Iterable[CanonicalTx]) -> None:
-        superseded.update(
-            (t.id, f"official_import_exists:{tx_day(t).year}") for t in deposits)
-
-    lendings = [t for t in imported if is_lending_deposit(t)]
-    for run in match_deposits(lendings, left()).values():
-        supersede(run)
-    viewer_keys = {event_key(t) for t in viewer_txs}
-    recorded = [t for t in imported if not is_lending_deposit(t)
-                and day_kind_asset(t) not in viewer_keys]
-    matched = match_deposits(left(), recorded)
-    supersede([t for t in viewer_txs if t.id in matched])
-
-    keys = {event_key(t) for t in (*crawl_txs, *viewer_txs)
-            if t.id not in superseded} - {None}
-    outranked = [t for t in partial if event_key(t) in keys]
-    return superseded, outranked
-
-
-# ---------------------------------------------------------------------------
 # 旧形式の CSV を取り込むときの突き合わせ
 # ---------------------------------------------------------------------------
 
@@ -338,7 +279,7 @@ def reconcile_transfers(
     stale = [
         old.id for old in existing
         if (key := event_key(old)) in keys and (
-            # 直接取り込んだ方を残す（当年のクロール期間は次の同期で洗い替わる）
+            # 以前のクローラー由来のデータより、いま取り込んだ CSV を残す
             old.source == CRAWL_SOURCE != adapter.source_id
             # 新システムの期間の日次レポートは利確した分しか持たない
             or (_is_daily_report(old) and not is_old_system(key[0])))

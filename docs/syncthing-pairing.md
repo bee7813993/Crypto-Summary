@@ -1,53 +1,23 @@
-# Syncthing ペアリング仕様（両側共通）
+# ファイル同期の相手登録（Syncthing）
 
-PBR Lending のクロール結果を、クローラーを動かす機械から Crypto-Summary へ
-ファイル同期で運ぶ。その同期相手の登録を、Syncthing の GUI を触らずに
-それぞれのアプリの画面から済ませるための取り決め。
+別の機械から取り込みフォルダ（[`inbox-design.md`](./inbox-design.md)）へ取引履歴を運ぶ。
+その同期相手の登録を、Syncthing の GUI を触らずにアプリの画面から済ませるための仕様。
+実装: [`src/crypto_summary/core/syncthing.py`](../src/crypto_summary/core/syncthing.py)
 
-**両側が同じ取り決めに従わないと繋がらない。** この文書がその契約。
+## 受信側（アプリ）が作るフォルダ
 
-- 受信側の実装: [`src/crypto_summary/core/syncthing.py`](../src/crypto_summary/core/syncthing.py)
-- 送信側の実装: PBRLending-History-Check の `tools/syncthing.mjs`
-
-両実装を実際に繋いで、契約どおり噛み合うことを確認済み（送信側で登録 →
-受信側で承認 → 接続 → 4 ファイルだけ転送 → 台帳へ 612 件取り込み）。
-
-## 役割
-
-| | 送信側 | 受信側 |
+| 項目 | シングルユーザー | マルチユーザー |
 |---|---|---|
-| アプリ | PBRLending-History-Check | Crypto-Summary |
-| 同期するディレクトリ | `<repo>/outputs` | `PBR_CRAWL_DIR`（例 `/data/pbr-outputs`） |
-| フォルダ種別 | `sendonly` | `receiveonly` |
-| 除外設定 | **入れる**（下記） | 入れない |
+| フォルダ ID | `crypto-summary-inbox` | `cs-inbox-<入口名>` |
+| ラベル | `Crypto-Summary inbox` | `Crypto-Summary inbox (<入口名>)` |
+| パス | `IMPORT_DIR` | `IMPORT_DIR/<入口名>` |
+| 種別 | `receiveonly` | `receiveonly` |
 
-受信側は読むだけで書かない。だから片方向で足りる。
+受信側は読むだけで書かない。だから片方向で足りる。除外設定は入れない
+（何を送るかは送信側が決める）。
 
-## 共有する値（両側で一致させる）
-
-| 項目 | 値 |
-|---|---|
-| フォルダ ID | `pbr-lending-outputs` |
-| フォルダラベル | `PBR Lending outputs` |
-
-Syncthing はフォルダ**名ではなく ID** で結び付く。ID が違うと、繋がっても
-同期は始まらない。
-
-## 除外設定（送信側だけが入れる）
-
-取り込みに使う 4 ファイルだけを送る。`captures/` は生のスクレイピング結果で
-容量が大きく、取り込みには使わない。
-
-```
-!pbrlending_crawled.latest.json
-!last_crawl.json
-!viewer_transfers.json
-!viewer_ledger.json
-*
-```
-
-`POST /rest/db/ignores?folder=pbr-lending-outputs` に
-`{"ignore": [...]}` で書く。
+Syncthing はフォルダ**名ではなく ID** で結び付く。**送信側のフォルダにも同じ ID を
+付けること。** ID が違うと、繋がっても同期は始まらない。
 
 ## ペアリングの手順
 
@@ -55,14 +25,13 @@ Syncthing は**双方が相手を登録しないと繋がらない**。「どん
 という設定は存在しない（あればセキュリティホールなので当然）。したがって
 到達できるのは次の形。
 
-1. どちらか一方の画面で、相手のデバイス ID を貼り付けて「登録」
-   → デバイス登録 + 自分側のフォルダ作成 + 相手への共有
-2. もう一方の画面に「承認待ち」として現れる → 「承認」を 1 回押す
-   → 同じくデバイス登録 + 自分側のフォルダ作成
+1. どちらか一方で、相手のデバイス ID を登録し、フォルダを共有する
+   （アプリの画面では ID を貼り付けて「登録」）
+2. もう一方に「承認待ち」として現れる → 承認する
 3. 接続が成立し、同期が始まる
 
-どちらの側から始めてもよい。承認する側も、自分のパス・種別・除外設定は
-自分が知っているので、承認時に自動で正しく設定できる。
+どちらの側から始めてもよい。アプリの画面で登録・承認すると、受信側のフォルダの
+作成と共有までまとめて行う。
 
 ## 使う API
 
@@ -82,7 +51,6 @@ API キーは Syncthing 全体を操作できるので、**その Syncthing を�
 | フォルダ一覧 | `GET /rest/config/folders` |
 | フォルダ追加 | `POST /rest/config/folders` |
 | フォルダ更新 | `PUT /rest/config/folders/<id>` |
-| 除外設定 | `POST /rest/db/ignores?folder=<id>` |
 | 接続状況 | `GET /rest/system/connections` → `connections[<id>].connected` |
 | 新規オブジェクトの雛形 | `GET /rest/config/defaults/device` `.../folder` |
 
@@ -100,7 +68,7 @@ Syncthing v2.0.16 / v2.1.2 で実機確認した内容。
 含めないとフォルダは作られるが同期が始まらない。
 
 ```json
-{ "id": "pbr-lending-outputs", "path": "...", "type": "receiveonly",
+{ "id": "crypto-summary-inbox", "path": "...", "type": "receiveonly",
   "devices": [{"deviceID": "<自分>"}, {"deviceID": "<相手>"}] }
 ```
 
@@ -112,16 +80,6 @@ Syncthing v2.0.16 / v2.1.2 で実機確認した内容。
 
 **未設定・未接続を例外にしない。** 画面が壊れないよう、状態として返す
 （`configured` / `reachable` / エラーコード）。
-
-## 画面に出すもの
-
-両側で同じ構成にすると迷わない。
-
-- 自分のデバイス ID（コピーボタン付き。相手に貼ってもらう）
-- 相手のデバイス ID の入力欄と「登録」
-- 承認待ちがあれば「〜が接続を求めています」＋「承認」「却下」
-- 登録済みの相手と接続状況（接続中／未接続）
-- 同期フォルダのパスと種別。あるべき設定と食い違っていれば警告
 
 ## Syncthing をコンテナで動かす場合
 
@@ -143,7 +101,7 @@ Syncthing を使いたいなら `insecureSkipHostcheck` を有効にする必要
 
 **フォルダのパスは Syncthing コンテナから見た形で渡す。** アプリと
 Syncthing でマウント位置が違うと、存在しないパスのフォルダを作ってしまう。
-同じパスに見せるのが一番簡単。違う場合は `SYNCTHING_FOLDER_PATH` で上書きする。
+同じパスに見せるのが一番簡単。違う場合は `SYNCTHING_INBOX_PATH` で上書きする。
 
 **同期サイドカーに台帳を触らせない。** ボリュームを分け、アプリ側は
 `:ro` で読むだけにする。同期で届くファイル以外は共有しない。
@@ -156,7 +114,7 @@ Syncthing はそこを作ってしまい、エラーも出さずに 0 件のま�
 
 `GET /rest/db/status?folder=<id>` の `globalFiles` が 0 なら、相手側のフォルダが
 空か、パスが噛み合っていない。画面には状態と件数を出し、「接続しているのに
-0 件」のときは警告する（受信側の実装では `stalled`）。
+0 件」のときは警告する（実装では `stalled`）。
 
 コンテナで動かす構成では特に起きやすい。アプリのコンテナと Syncthing の
 コンテナでマウント位置が違うのに、アプリが**自分から見たパス**を渡すと、
@@ -172,4 +130,4 @@ syncthing serve --home <dirB> --gui-address=127.0.0.1:18385 --gui-apikey=keyB --
 ```
 
 片側で相手の ID を登録 → もう片側の承認待ちに出る → 承認 → 接続 →
-ファイルを置いて転送されること、除外対象が転送されないこと、を確認する。
+ファイルを置いて転送されること、を確認する。

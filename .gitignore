@@ -36,7 +36,7 @@ _mcp_tokens.json
 # 構わないが、注文ID・オンチェーンのTXハッシュ・入出金額が入るのでコミットしない。
 samples/
 
-# このマシン固有の compose 設定（クローラーのパスなど）。
+# このマシン固有の compose 設定。
 # Compose が docker-compose.yml に自動で重ねる。
 docker-compose.override.yml
 

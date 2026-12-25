@@ -12,6 +12,7 @@ import pytest
 from crypto_summary.core import syncthing as st
 
 _ID_A = "OVFICYT-2QFXQ7G-U4IPHBY-JCGVWYS-AHN7LCN-6PUI7OA-E4246CJ-KK3YXAJ"
+_FOLDER = {"folder_id": st.INBOX_FOLDER_ID, "label": st.INBOX_FOLDER_LABEL}
 _ID_ME = "7A3E2LP-T5IJYRA-C5OZCME-PD25DSZ-JQZFFE2-RXQU5SQ-YZ6ZLNU-UUSRWAL"
 
 
@@ -24,7 +25,6 @@ def api(monkeypatch):
     state = {
         "devices": [],
         "folders": [],
-        "ignores": None,
         "calls": [],
         "pending": {},
         "connections": {},
@@ -72,9 +72,6 @@ def api(monkeypatch):
             return {"deviceID": "", "name": "", "autoAcceptFolders": False}
         if path == "/rest/config/defaults/folder":
             return {"id": "", "label": "", "path": "", "type": "sendreceive"}
-        if path == "/rest/db/ignores":
-            state["ignores"] = body["ignore"]
-            return None
         raise AssertionError(f"未対応の呼び出し: {method} {path}")
 
     monkeypatch.setattr(st, "_request", fake_request)
@@ -104,18 +101,18 @@ def test_normalize_rejects_bad_ids(raw):
 # ---- 登録 ----
 
 def test_add_device_registers_once(api):
-    st.add_device(_ID_A, "crawler")
-    st.add_device(_ID_A, "crawler")
+    st.add_device(_ID_A, "sender")
+    st.add_device(_ID_A, "sender")
     assert [d["deviceID"] for d in api["devices"]] == [_ID_A]
 
 
 def test_folder_includes_self_and_peer(api):
     """自分自身を devices に含めないと同期が始まらない。"""
-    st.ensure_folder("/data/pbr-outputs", "receiveonly", [_ID_A])
+    st.ensure_folder("/data/inbox", "receiveonly", [_ID_A], **_FOLDER)
 
     folder = api["folders"][0]
-    assert folder["id"] == st.FOLDER_ID
-    assert folder["path"] == "/data/pbr-outputs"
+    assert folder["id"] == st.INBOX_FOLDER_ID
+    assert folder["path"] == "/data/inbox"
     assert folder["type"] == "receiveonly"
     assert [d["deviceID"] for d in folder["devices"]] == [_ID_ME, _ID_A]
 
@@ -123,11 +120,11 @@ def test_folder_includes_self_and_peer(api):
 def test_existing_folder_keeps_path_and_type(api):
     """利用者が変えたかもしれないので、既存フォルダの設定は上書きしない。"""
     api["folders"].append({
-        "id": st.FOLDER_ID, "path": "/custom", "type": "sendreceive",
+        "id": st.INBOX_FOLDER_ID, "path": "/custom", "type": "sendreceive",
         "devices": [{"deviceID": _ID_ME}],
     })
 
-    st.ensure_folder("/data/pbr-outputs", "receiveonly", [_ID_A])
+    st.ensure_folder("/data/inbox", "receiveonly", [_ID_A], **_FOLDER)
 
     folder = api["folders"][0]
     assert folder["path"] == "/custom"
@@ -135,37 +132,33 @@ def test_existing_folder_keeps_path_and_type(api):
     assert [d["deviceID"] for d in folder["devices"]] == [_ID_ME, _ID_A]
 
 
-def test_pair_sets_ignores_only_when_given(api):
-    st.pair(_ID_A, "app", path="/out", folder_type="sendonly",
-            ignores=list(st.SEND_IGNORE_PATTERNS))
-    assert api["ignores"][-1] == "*"
-    assert "!last_crawl.json" in api["ignores"]
-
-
-def test_pair_without_ignores_leaves_them_alone(api):
-    st.pair(_ID_A, "crawler", path="/data/pbr-outputs", folder_type="receiveonly")
-    assert api["ignores"] is None
+def test_pair_registers_device_and_folder(api):
+    st.pair(_ID_A, "sender", path="/data/inbox", folder_type="receiveonly", **_FOLDER)
+    assert [d["deviceID"] for d in api["devices"]] == [_ID_A]
+    assert api["folders"][0]["id"] == st.INBOX_FOLDER_ID
 
 
 # ---- 画面用の状態 ----
 
 def test_overview_reports_pending_and_connection(api):
-    api["pending"][_ID_A] = {"name": "crawler", "time": "2026-08-05T12:00:00Z"}
-    api["devices"].append({"deviceID": _ID_A, "name": "crawler"})
+    api["pending"][_ID_A] = {"name": "sender", "time": "2026-08-05T12:00:00Z"}
+    api["devices"].append({"deviceID": _ID_A, "name": "sender"})
     api["connections"][_ID_A] = {"connected": True}
 
-    ov = st.overview("/data/pbr-outputs", "receiveonly")
+    ov = st.overview("/data/inbox", "receiveonly",
+                     folder_id=st.INBOX_FOLDER_ID)
 
     assert ov["configured"] and ov["reachable"]
     assert ov["my_device_id"] == _ID_ME
     assert ov["pending_devices"][0]["device_id"] == _ID_A
     assert ov["devices"][0]["connected"] is True
-    assert ov["expected_path"] == "/data/pbr-outputs"
+    assert ov["expected_path"] == "/data/inbox"
 
 
 def test_overview_when_not_configured(monkeypatch):
     monkeypatch.delenv(st.API_KEY_ENV, raising=False)
-    ov = st.overview("/data/pbr-outputs", "receiveonly")
+    ov = st.overview("/data/inbox", "receiveonly",
+                     folder_id=st.INBOX_FOLDER_ID)
     assert ov["configured"] is False
     assert ov["reachable"] is False
 
@@ -177,7 +170,8 @@ def test_overview_when_unreachable(monkeypatch):
         raise st.SyncthingError("unreachable", "接続できません")
 
     monkeypatch.setattr(st, "_request", boom)
-    ov = st.overview("/data/pbr-outputs", "receiveonly")
+    ov = st.overview("/data/inbox", "receiveonly",
+                     folder_id=st.INBOX_FOLDER_ID)
     assert ov["configured"] is True
     assert ov["reachable"] is False
     assert ov["error_code"] == "unreachable"
@@ -187,10 +181,10 @@ def test_overview_when_unreachable(monkeypatch):
 
 def _paired(api, connected=True):
     """相手と繋がっていて、同期フォルダもある状態を作る。"""
-    api["devices"].append({"deviceID": _ID_A, "name": "crawler"})
+    api["devices"].append({"deviceID": _ID_A, "name": "sender"})
     api["connections"][_ID_A] = {"connected": connected}
     api["folders"].append({
-        "id": st.FOLDER_ID, "path": "/data/pbr-outputs", "type": "receiveonly",
+        "id": st.INBOX_FOLDER_ID, "path": "/data/inbox", "type": "receiveonly",
         "devices": [{"deviceID": _ID_ME}, {"deviceID": _ID_A}],
     })
 
@@ -200,7 +194,8 @@ def test_overview_reports_folder_state(api):
     api["folder_status"].update(
         {"state": "syncing", "globalFiles": 4, "localFiles": 2, "needFiles": 2})
 
-    folder = st.overview("/data/pbr-outputs", "receiveonly")["folder"]
+    folder = st.overview("/data/inbox", "receiveonly",
+                     folder_id=st.INBOX_FOLDER_ID)["folder"]
 
     assert folder["state"] == "syncing"
     assert folder["global_files"] == 4
@@ -211,7 +206,8 @@ def test_stalled_when_connected_but_no_files(api):
     """接続しているのに 0 件は、どちらかのフォルダ設定が噛み合っていない印。"""
     _paired(api)
 
-    ov = st.overview("/data/pbr-outputs", "receiveonly")
+    ov = st.overview("/data/inbox", "receiveonly",
+                     folder_id=st.INBOX_FOLDER_ID)
 
     assert ov["stalled"] is True
     assert ov["folder"]["stalled"] is True
@@ -221,14 +217,16 @@ def test_not_stalled_when_files_are_visible(api):
     _paired(api)
     api["folder_status"]["globalFiles"] = 4
 
-    assert st.overview("/data/pbr-outputs", "receiveonly")["stalled"] is False
+    assert st.overview("/data/inbox", "receiveonly",
+                     folder_id=st.INBOX_FOLDER_ID)["stalled"] is False
 
 
 def test_not_stalled_when_peer_is_offline(api):
     """未接続なら 0 件でも当然。設定の誤りとは区別する。"""
     _paired(api, connected=False)
 
-    assert st.overview("/data/pbr-outputs", "receiveonly")["stalled"] is False
+    assert st.overview("/data/inbox", "receiveonly",
+                     folder_id=st.INBOX_FOLDER_ID)["stalled"] is False
 
 
 def test_not_stalled_when_folder_has_errors(api):
@@ -236,23 +234,26 @@ def test_not_stalled_when_folder_has_errors(api):
     _paired(api)
     api["folder_status"]["errors"] = 1
 
-    assert st.overview("/data/pbr-outputs", "receiveonly")["stalled"] is False
+    assert st.overview("/data/inbox", "receiveonly",
+                     folder_id=st.INBOX_FOLDER_ID)["stalled"] is False
 
 
 def test_folder_errors_are_reported(api):
     _paired(api)
     api["folder_errors"] = [{"error": "permission denied", "path": "x"}]
 
-    folder = st.overview("/data/pbr-outputs", "receiveonly")["folder"]
+    folder = st.overview("/data/inbox", "receiveonly",
+                     folder_id=st.INBOX_FOLDER_ID)["folder"]
 
     assert folder["messages"] == ["permission denied"]
 
 
 def test_no_folder_means_no_stall_warning(api):
-    api["devices"].append({"deviceID": _ID_A, "name": "crawler"})
+    api["devices"].append({"deviceID": _ID_A, "name": "sender"})
     api["connections"][_ID_A] = {"connected": True}
 
-    ov = st.overview("/data/pbr-outputs", "receiveonly")
+    ov = st.overview("/data/inbox", "receiveonly",
+                     folder_id=st.INBOX_FOLDER_ID)
 
     assert ov["folder"] is None
     assert ov["stalled"] is False

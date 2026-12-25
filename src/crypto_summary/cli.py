@@ -13,13 +13,6 @@ from .core.ledger import Ledger
 from .core.models import CanonicalTx, TxType
 from .core.prices import fetch_prices as _fetch_prices_core
 from .sources.csv_import import EXCHANGE_SOURCES
-from .sources.jp.pbr_crawl import (
-    ENV_VAR as _PBR_ENV_VAR,
-    SOURCE_ID as _PBR_SOURCE_ID,
-    PbrSyncError,
-    purge_pbr_crawl_year,
-    sync_pbr_crawl,
-)
 
 
 def _fetch_prices(assets: list[str], currency: str) -> dict[str, Decimal]:
@@ -425,20 +418,11 @@ def inbox_group() -> None:
     """
 
 
-def _inbox_legacy() -> list:
-    """入口の外にあるフォルダ単位: 従来の PBR_CRAWL_DIR（設定されていれば）。"""
-    from .sources.jp.pbr_crawl import ENV_VAR, SOURCE_ID, resolve_crawl_dir
-
-    directory = resolve_crawl_dir()
-    return [(SOURCE_ID, directory, ENV_VAR)] if directory is not None else []
-
-
-def _inbox_root(dir_opt: Path | None) -> Path | None:
-    """入口。無くても従来の PBR_CRAWL_DIR があれば None を返して続行する。"""
+def _inbox_root(dir_opt: Path | None) -> Path:
     from .core import inbox as cs_inbox
 
     root = cs_inbox.resolve_import_dir(dir_opt)
-    if root is None and not _inbox_legacy():
+    if root is None:
         console.print(
             f"[red]エラー:[/red] 取り込みフォルダが未設定です。"
             f"--dir で指定するか、環境変数 {cs_inbox.IMPORT_DIR_ENV} を設定してください。"
@@ -454,14 +438,13 @@ _INBOX_STATUS_STYLE = {
 
 
 def _print_inbox_report(report: dict) -> None:
-    if not report.get("exists", True) and report.get("root"):
+    if not report.get("exists", True):
         console.print(f"[yellow]{report['root']} がありません。[/yellow]")
     kind = "予定" if report.get("dry_run") else "結果"
     console.print(
         f"[bold]{kind}[/bold]  新規 {len(report['imported'])} / 入れ直し {len(report['replaced'])} / "
         f"変更なし {report['unchanged']} / エラー {len(report['errors'])} / "
-        f"整定待ち {len(report['pending'])} / 見送り {len(report.get('blocked', []))} / "
-        f"消失 {len(report['missing'])}"
+        f"整定待ち {len(report['pending'])} / 消失 {len(report['missing'])}"
     )
     for p in report["imported"]:
         console.print(f"  [green]+[/green] {p}")
@@ -469,8 +452,6 @@ def _print_inbox_report(report: dict) -> None:
         console.print(f"  [green]↻[/green] {p}")
     for e in report["errors"]:
         console.print(f"  [red]✗[/red] {e['path']}: {e['message']}")
-    for b in report.get("blocked", []):
-        console.print(f"  [yellow]■[/yellow] {b['path']}: {b['message']}（--force で取り込めます）")
     for p in report["pending"]:
         console.print(f"  [cyan]…[/cyan] {p}（更新直後のため次回）")
     for p in report["missing"]:
@@ -495,13 +476,9 @@ def inbox_status_cmd(ctx: click.Context, dir_opt: Path | None) -> None:
     from .core import inbox as cs_inbox
 
     root = _inbox_root(dir_opt)
-    st = cs_inbox.status(ctx.obj["db"], root, legacy_folders=_inbox_legacy())
-    if root is not None:
-        console.print(f"取り込みフォルダ: [cyan]{root}[/cyan]" + ("" if st["exists"] else "  [yellow](まだありません)[/yellow]"))
-    else:
-        console.print("取り込みフォルダ: [dim]未設定（IMPORT_DIR）。従来の PBR_CRAWL_DIR だけを見ています[/dim]")
+    st = cs_inbox.status(ctx.obj["db"], root)
+    console.print(f"取り込みフォルダ: [cyan]{root}[/cyan]" + ("" if st["exists"] else "  [yellow](まだありません)[/yellow]"))
     console.print(f"使えるフォルダ名（取引所）: {', '.join(st['exchanges'])}")
-    console.print(f"フォルダ単位の取引所: {', '.join(st['folder_exchanges'])}（<名前>/ ディレクトリ全体で 1 単位）")
     if not st["files"]:
         console.print("[dim]ファイルはありません。IMPORT_DIR/<取引所>/ に取引履歴を置いてください。[/dim]")
     else:
@@ -516,10 +493,9 @@ def inbox_status_cmd(ctx: click.Context, dir_opt: Path | None) -> None:
         for f in st["files"]:
             style = _INBOX_STATUS_STYLE.get(f["status"], "")
             state = f["status"] + ("（更新あり）" if f.get("changed") else "")
-            path = f["path"] + (f"  ← {f['directory']}" if f.get("legacy") and f.get("directory") else "")
             table.add_row(
                 f"[{style}]{state}[/{style}]" if style else state,
-                path, f["exchange"], f["source"],
+                f["path"], f["exchange"], f["source"],
                 "" if f.get("tx_count") is None else str(f["tx_count"]),
                 (f.get("imported_at") or "")[:16].replace("T", " "),
                 f.get("message") or "",
@@ -537,20 +513,15 @@ def inbox_status_cmd(ctx: click.Context, dir_opt: Path | None) -> None:
 @click.option("--dry-run", is_flag=True, default=False, help="取り込まず、予定だけ表示する")
 @click.option("--retry", "retry_paths", multiple=True, metavar="PATH",
               help="内容が同じでも入れ直すファイル（入口からの相対パス。複数可）")
-@click.option("--force", is_flag=True, default=False,
-              help="フォルダ単位の取引所（PBR クローラー）が見送り状態でも取り込む")
 @click.option("--watch", is_flag=True, default=False, help="常駐して繰り返し走査する")
 @click.option("--interval", default=None, type=int, metavar="SEC",
               help="--watch の間隔（省略時: 環境変数 INBOX_POLL_SECONDS、既定 30）")
 @click.pass_context
 def inbox_sync_cmd(
     ctx: click.Context, dir_opt: Path | None, dry_run: bool,
-    retry_paths: tuple[str, ...], force: bool, watch: bool, interval: int | None,
+    retry_paths: tuple[str, ...], watch: bool, interval: int | None,
 ) -> None:
-    """取り込みフォルダを走査し、必要なファイルだけ取り込む。
-
-    PBR_CRAWL_DIR が設定されていれば、従来の PBR クローラー連携もここで取り込む。
-    """
+    """取り込みフォルダを走査し、必要なファイルだけ取り込む。"""
     import time as _time
 
     from .core import inbox as cs_inbox
@@ -559,8 +530,7 @@ def inbox_sync_cmd(
     db = ctx.obj["db"]
     every = interval if interval is not None else (cs_inbox.poll_seconds() or cs_inbox.DEFAULT_POLL_SECONDS)
     while True:
-        report = cs_inbox.sync_inbox(db, root, dry_run=dry_run, retry=set(retry_paths),
-                                     force=force, legacy_folders=_inbox_legacy())
+        report = cs_inbox.sync_inbox(db, root, dry_run=dry_run, retry=set(retry_paths))
         _print_inbox_report(report)
         if not watch or dry_run:
             break
@@ -1333,7 +1303,6 @@ def sources() -> None:
         "pbr":                  "PBR Lending（取引履歴・日次レポート・入出金履歴を自動判定）",
         "pbr_lending":          "PBR Lending 貸出日次レポート",
         "pbr_transfers":        "PBR Lending 入出金履歴",
-        "pbr_crawl":            "PBR Lending クローラー正規化JSON（取り込みは sync-pbr を使う）",
         "bitflyer":             "bitFlyer TradeHistory.csv（現物総合台帳）",
         "bitflyer_collateral":  "bitFlyer CollateralHistory.csv（FX/CFD 証拠金）",
         "bitflyer_conversion":  "bitFlyer ConversionHistory.csv（両替）",
@@ -1383,159 +1352,6 @@ def clear(ctx: click.Context, source: str | None, yes: bool) -> None:
     n = ledger.clear(source)
     ledger.close()
     console.print(f"[green]✓[/green] {n} 件を削除しました（{source or '全ソース'}）。")
-
-
-# ---------------------------------------------------------------------------
-# sync-pbr (PBRLending-History-Check のクロール結果を取り込む)
-# ---------------------------------------------------------------------------
-
-_RECON_STATUS_LABEL = {
-    "ok": "[green]一致[/green]",
-    "accrued_pending": "[cyan]未収利息の範囲内[/cyan]",
-    "warn": "[yellow]要確認[/yellow]",
-}
-
-
-def _print_reconciliation(rows: list[dict]) -> None:
-    """台帳残高とサイト実残高の突き合わせを表示する。"""
-    if not rows:
-        return
-    table = Table(title="PBR 残高照合", box=box.ROUNDED)
-    table.add_column("資産", style="cyan")
-    table.add_column("台帳残高", justify="right")
-    table.add_column("サイト実残高", justify="right")
-    table.add_column("差分", justify="right")
-    table.add_column("未収利息(参考)", justify="right")
-    table.add_column("状態")
-    for row in rows:
-        table.add_row(
-            row["currency"], row["ledger"], row["snapshot"], row["drift"],
-            row["accrued_interest"],
-            _RECON_STATUS_LABEL.get(row["status"], row["status"]),
-        )
-    console.print(table)
-    console.print(
-        "[dim]差分は「契約内で発生済みだが、まだ付与されていない利息」で説明できる"
-        "ことが多い。未収利息を超える差分は要確認。[/dim]"
-    )
-
-
-@cli.command("sync-pbr")
-@click.option(
-    "--crawl-dir", default=None,
-    type=click.Path(file_okay=False, path_type=Path),
-    help=f"PBRLending-History-Check の outputs ディレクトリ（省略時: 環境変数 {_PBR_ENV_VAR}）",
-)
-@click.option("--force", is_flag=True, default=False,
-              help="クロールが正常終了していなくても同期する")
-@click.option("--dry-run", is_flag=True, default=False,
-              help="削除・取り込みをせず、対象期間と件数だけ表示する")
-@click.option("--purge-year", type=int, default=None, metavar="YYYY",
-              help="公式CSVへ移行する年を指定して、その年のクロール由来データを削除する（同期はしない）")
-@click.option("--yes", "-y", is_flag=True, default=False,
-              help="確認プロンプトをスキップ")
-@click.pass_context
-def sync_pbr_cmd(
-    ctx: click.Context, crawl_dir: Path | None, force: bool,
-    dry_run: bool, purge_year: int | None, yes: bool,
-) -> None:
-    """PBR Lending のクロール結果を取り込む（対象期間を洗い替える）。
-
-    クローラーは同じ期間を何度でも取り直すため、追記ではなく期間ごと
-    置き換える。何度実行しても結果は同じ。
-
-    取り込みフォルダ（crypto-summary inbox sync）でも同じ処理が走る。
-    このコマンドはその PBR 部分だけを、プレビュー付きで実行する互換経路。
-    """
-    db = ctx.obj["db"]
-
-    if purge_year is not None:
-        start = datetime(purge_year, 1, 1, tzinfo=timezone.utc)
-        end = datetime(purge_year + 1, 1, 1, tzinfo=timezone.utc)
-        ledger = Ledger(db)
-        try:
-            target = ledger.count_in_window([_PBR_SOURCE_ID], start, end)
-        finally:
-            ledger.close()
-        n = target.get(_PBR_SOURCE_ID, 0)
-        if n == 0:
-            console.print(f"[yellow]{purge_year} 年のクロール由来データはありません。[/yellow]")
-            return
-        if not yes and not click.confirm(
-            f"{purge_year} 年のクロール由来データ {n} 件を削除します"
-            f"（公式CSV由来のデータには触れません）。よろしいですか？"
-        ):
-            console.print("[dim]キャンセルしました。[/dim]")
-            return
-        result = purge_pbr_crawl_year(db, purge_year)
-        console.print(
-            f"[green]✓[/green] {result['deleted']} 件を削除しました"
-            f"（{purge_year} 年 / source={_PBR_SOURCE_ID}）。\n"
-            f"[dim]公式の年間履歴CSVを import --exchange pbr で取り込んでください。[/dim]"
-        )
-        return
-
-    try:
-        preview = sync_pbr_crawl(db, crawl_dir, force=force, dry_run=True)
-    except PbrSyncError as e:
-        console.print(f"[red]{e.message}[/red]")
-        if e.code in ("marker_missing", "unhealthy"):
-            console.print("[dim]--force を付けると強制的に同期できます。[/dim]")
-        raise click.Abort()
-
-    window = preview["window"]
-    deleted = {k: v for k, v in preview["deleted"].items() if k != "total"}
-    viewer_note = (
-        f"（うち {preview['parsed_viewer']} 件はビューアへ手動インポートした過年度データ）"
-        if preview.get("parsed_viewer") else ""
-    )
-    crawl_line = (
-        f"  クロール : {preview['crawl_window_start'][:10]} 以降\n"
-        if preview.get("crawl_window_start") else "  クロール : なし\n"
-    )
-    console.print(
-        f"取り込み元: [cyan]{preview['crawl_dir']}[/cyan]\n"
-        f"  対象期間 : {window['start'][:10]} 〜 {window['end_exclusive'][:10]}（末日を含まない）\n"
-        + crawl_line +
-        f"  取り込み : {preview['parsed']} 件{viewer_note}\n"
-        f"  洗い替え : {preview['deleted']['total']} 件"
-        f"{'（' + ', '.join(f'{k}={v}' for k, v in sorted(deleted.items())) + '）' if deleted else ''}"
-    )
-    for warning in preview["sync_warnings"] + preview["crawl_warnings"]:
-        console.print(f"[yellow]警告: {warning}[/yellow]")
-
-    if dry_run:
-        _print_reconciliation(preview["reconciliation"])
-        console.print("[dim]--dry-run のため変更していません。[/dim]")
-        return
-
-    if not yes and not click.confirm("この内容で同期しますか？"):
-        console.print("[dim]キャンセルしました。[/dim]")
-        return
-
-    # 取り込みフォルダのフォルダ単位経路（sync_unit）を通す。内容は従来と同じだが、
-    # 画面の「取り込みフォルダ」一覧の記録も更新される（inbox sync と同じ扱いになる）。
-    from .core import inbox as cs_inbox
-    from .sources.jp.pbr_crawl import resolve_crawl_dir as _resolve_crawl_dir
-
-    directory = _resolve_crawl_dir(crawl_dir)
-    key = f"{_PBR_SOURCE_ID}/@{_PBR_ENV_VAR}"
-    try:
-        result = cs_inbox.sync_unit(
-            db, None, key, force=force,
-            legacy_folders=[(_PBR_SOURCE_ID, directory, _PBR_ENV_VAR)])
-    except PbrSyncError as e:
-        console.print(f"[red]{e.message}[/red]")
-        raise click.Abort()
-
-    console.print(
-        f"[green]✓[/green] {result['parsed']} 件を取り込みました"
-        f"（削除 {result['deleted']['total']} 件 / 新規 {result['inserted']} 件）。"
-    )
-    if result["skip_reasons"]:
-        detail = ", ".join(f"{k}={v}" for k, v in sorted(result["skip_reasons"].items()))
-        console.print(f"[dim]対象外として除いた行: {result['skipped']} 件（{detail}）[/dim]")
-    _print_reconciliation(result["reconciliation"])
 
 
 # ---------------------------------------------------------------------------

@@ -79,7 +79,7 @@ def test_pages_sit_directly_in_main():
 def test_cards_sit_in_their_page():
     parser = _parse()
     # 取り込み系はインポート画面に
-    for el_id in ("inbox-section", "pbr-sync-section", "import-accounts-table",
+    for el_id in ("inbox-section", "import-accounts-table",
                   "import-batches-table"):
         assert "page-import" in _ids(parser, el_id), el_id
     # 利用者ごとの設定は設定ページに。管理者だけの囲みには入れない（全員に出す）

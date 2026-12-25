@@ -1,12 +1,9 @@
 """PBR の取り込み経路どうしの突き合わせ（pbr_events）のテスト
 
-2026-03-02 のシステム移行をまたぐデータを、日次レポート・入出金履歴・取引履歴・
-クローラー同期から取り込む。同じ出来事が何通りの経路で入っても、どの順で
-取り込んでも、欠落も二重計上もしないことを確かめる。
+2026-03-02 のシステム移行をまたぐデータを、日次レポート・入出金履歴・取引履歴から
+取り込む。同じ出来事が何通りの経路で入っても（廃止したクローラー連携のデータが
+台帳に残っていても）、どの順で取り込んでも、欠落も二重計上もしないことを確かめる。
 """
-import json
-import os
-import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from itertools import permutations
@@ -17,16 +14,7 @@ import pytest
 from crypto_summary.core.importer import import_file
 from crypto_summary.core.ledger import Ledger
 from crypto_summary.core.models import CanonicalTx, TxType
-from crypto_summary.sources.jp.pbr_crawl import (
-    ARTIFACT_NAME,
-    MARKER_NAME,
-    VIEWER_LEDGER_NAME,
-    VIEWER_TRANSFERS_NAME,
-    sync_pbr_crawl,
-)
 from crypto_summary.sources.jp.pbr_events import LENDING_DEPOSIT_ID_PREFIX
-
-pytestmark = pytest.mark.usefixtures("pbr_today")
 
 _DAILY_COLUMNS = (
     "日付", "通貨種別", "貸出数量", "総単日受取予定利息", "総累計受取予定利息",
@@ -94,31 +82,22 @@ def files(tmp_path: Path) -> dict[str, Path]:
     return paths
 
 
-@pytest.fixture
-def crawl_dir(tmp_path: Path) -> Path:
-    """新システムのクロール結果と、クローラー画面へ手動インポートした旧システム分。"""
-    d = tmp_path / "outputs"
-    d.mkdir()
-    data = {
-        ARTIFACT_NAME: {
-            "end_date": "2026-03-04",
-            "daily_ranges": [{"date_from": "2026-03-03", "date_to": "2026-03-03",
-                              "currency": "BTC", "daily_expected_interest": "0.001"}],
-            "wallet_events": [{"date": "2026-03-04", "currency": "BTC",
-                               "type": "返還利息", "amount": "0.001"}],
-            "transfer_events": [{"date": "2026-03-04", "currency": "BTC",
-                                 "type": "入庫", "amount": "2"}],
-        },
-        MARKER_NAME: {"runId": "r1", "phase": "done", "failedCurrencies": []},
-        VIEWER_TRANSFERS_NAME: {"rows": [
-            dict(zip(("日付", "通貨種別", "区分", "数量"), r)) for r in _OLD_DEPOSITS]},
-        VIEWER_LEDGER_NAME: {"rows": _DAILY},
-    }
-    old = time.time() - 3600
-    for name, body in data.items():
-        (d / name).write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
-        os.utime(d / name, (old, old))
-    return d
+def _seed_crawled(db_path: Path) -> None:
+    """廃止したクローラー連携で取り込み済みの台帳（ソース pbr_crawl）を作る。"""
+    rows = [(d, a, TxType.DEPOSIT, "pbr_deposit", q) for d, a, _, q in _OLD_DEPOSITS] + [
+        ("2026-01-13", "BTC", TxType.REWARD, "premium_migration_interest", "0.01"),
+        ("2026-03-03", "BTC", TxType.REWARD, "daily_interest", "0.001"),
+        ("2026-03-04", "BTC", TxType.REWARD, "return_interest", "0.001"),
+        ("2026-03-04", "BTC", TxType.DEPOSIT, "pbr_deposit", "2"),
+    ]
+    ledger = Ledger(db_path)
+    ledger.upsert_many([CanonicalTx(
+        id=CanonicalTx.make_id("pbr_crawl", f"{day}|{label}|{asset}|{amount}"),
+        source="pbr_crawl", type=kind, label=label,
+        timestamp=datetime.fromisoformat(day).replace(tzinfo=timezone.utc),
+        received_asset=asset, received_amount=Decimal(amount),
+    ) for day, asset, kind, label, amount in rows])
+    ledger.close()
 
 
 @pytest.fixture
@@ -159,31 +138,24 @@ def _expected() -> dict[str, Decimal]:
 
 # ---- 全体: 組み合わせと順序 ----
 
-@pytest.mark.parametrize("year", [2026, 2027])
+@pytest.mark.parametrize("crawled", [False, True])
 @pytest.mark.parametrize("steps", [
     ("daily", "lending", "wallet"),                        # 公式の CSV だけ
     ("daily", "transfers", "lending", "wallet"),
-    ("daily", "transfers", "sync"),
-    ("daily", "lending", "wallet", "sync"),
 ], ids="+".join)
-def test_any_order_gives_the_same_balance(
-    files, crawl_dir, tmp_path, pbr_today, steps, year,
-):
-    """年が明けて「当年」でなくなった 2026 年のデータでも同じ。"""
-    pbr_today(year, 1, 5)
-    expected = _expected()
-    if "lending" not in steps:
-        # 移行時の未受取利息は取引履歴にしか無い
-        expected = {"BTC": expected["BTC"] - Decimal("0.02"),
-                    "USDC": expected["USDC"] - Decimal("1.5")}
+def test_any_order_gives_the_same_ledger(files, tmp_path, steps, crawled):
+    """手作り CSV や以前のクローラー由来のデータは、公式の CSV ですべて置き換わる。"""
+    ledgers = set()
     for n, order in enumerate(permutations(steps)):
         db = tmp_path / f"{n}.db"
+        if crawled:
+            _seed_crawled(db)
         for step in (*order, *order):   # 2 周目は取り込み直し
-            if step == "sync":
-                sync_pbr_crawl(db, crawl_dir)
-            else:
-                import_file(db, "pbr", "pbr", files[step])
-        assert _balances(db) == expected, order
+            import_file(db, "pbr", "pbr", files[step])
+        assert _balances(db) == _expected(), order
+        assert {t.source for t in _all(db)} == {"pbr"}, order
+        ledgers.add(frozenset(t.id for t in _all(db)))
+    assert len(ledgers) == 1
 
 
 # ---- 旧システムの入金は日次レポートの貸出数量 ----
@@ -247,79 +219,25 @@ def test_same_report_under_another_default_source_is_not_doubled(files, db_path)
     assert _balances(db_path) == before
 
 
-# ---- クローラー同期 ----
-
-def test_deposits_survive_sync_after_importing_daily_report(files, crawl_dir, db_path):
-    """回帰: 日次レポートを入れて同期すると、同じ年の入金が台帳から消えていた。"""
-    sync_pbr_crawl(db_path, crawl_dir)
-    before = _balances(db_path)
-    import_file(db_path, "pbr", "pbr", files["daily"])
-    assert _balances(db_path) == before
-    result = sync_pbr_crawl(db_path, crawl_dir)
-    assert _balances(db_path) == before
-    assert _deposits(db_path)[:2] == _REPORTED
-    # 12/30 の BTC、1/13 の USDC 2 件と利確
-    assert result["skip_reasons"]["official_import_exists:2025"] == 1
-    assert result["skip_reasons"]["official_import_exists:2026"] == 3
-
-
-def test_official_files_leave_nothing_from_the_crawler(files, crawl_dir, db_path):
-    """公式ファイルを重ねるだけで、クローラー由来のデータはすべて置き換わる。"""
-    sync_pbr_crawl(db_path, crawl_dir)
-    for name in ("daily", "lending", "wallet"):
-        import_file(db_path, "pbr", "pbr", files[name])
-    assert {t.source for t in _all(db_path)} == {"pbr"}
-    assert _balances(db_path) == _expected()
-
-
-def test_dry_run_counts_match_the_real_sync(crawl_dir, db_path, tmp_path, pbr_today):
-    pbr_today(2027)
-    report = tmp_path / "new_days.csv"
-    report.write_text("\n".join([
-        ",".join(_DAILY_COLUMNS),
-        ",".join(_daily_row("2026-03-04", "BTC", **{_RETURN: "0.022"}).values()),
-    ]) + "\n", encoding="cp932")
-    import_file(db_path, "pbr", "pbr", report)
-    preview = sync_pbr_crawl(db_path, crawl_dir, dry_run=True)
-    result = sync_pbr_crawl(db_path, crawl_dir)
-    assert preview["deleted"] == result["deleted"] == {"pbr": 1, "total": 1}
-
-
-def test_sync_does_not_wash_the_old_system_period(files, crawl_dir, db_path, tmp_path):
-    """移行日の新システムの取引でクロール期間が 3/2 から始まっても、旧システムの
-    公式データは消さない。"""
-    artifact = json.loads((crawl_dir / ARTIFACT_NAME).read_text(encoding="utf-8"))
-    artifact["transfer_events"].append(
-        {"date": "2026-03-02", "currency": "ETH", "type": "入庫", "amount": "1"})
-    (crawl_dir / ARTIFACT_NAME).write_text(json.dumps(artifact), encoding="utf-8")
-    report = tmp_path / "last_day.csv"
-    report.write_text("\n".join([
-        ",".join(_DAILY_COLUMNS),
-        ",".join(_daily_row("2026-03-02", "XRP", 貸出数量="10",
-                            **{_RETURN: "0.5"}).values()),
-    ]) + "\n", encoding="cp932")
-    import_file(db_path, "pbr", "pbr", report)
-    sync_pbr_crawl(db_path, crawl_dir, force=True)
-    balances = _balances(db_path)
-    assert (balances["XRP"], balances["ETH"]) == (Decimal("10.5"), Decimal("1"))
-
+# ---- 新システム期間を含む日次レポート ----
 
 @pytest.mark.parametrize("report_first", [True, False])
-@pytest.mark.parametrize("year", [2026, 2027])
 def test_new_system_daily_report_yields_to_complete_interest(
-    crawl_dir, db_path, tmp_path, pbr_today, report_first, year,
+    files, db_path, tmp_path, report_first,
 ):
     """新システム期間の日次レポートは利確した分しか無い。毎日の利息と二重にしない。"""
-    pbr_today(year, 1, 5)
     report = tmp_path / "new_days.csv"
     report.write_text("\n".join([
         ",".join(_DAILY_COLUMNS),
         ",".join(_daily_row("2026-03-04", "BTC", 貸出数量="1", **{_RETURN: "0.022"}).values()),
     ]) + "\n", encoding="cp932")
+    transfers = tmp_path / "new_transfers.csv"
+    transfers.write_text(
+        "日付,通貨種別,区分,数量,備考\n2026-03-04,BTC,利息,0.001,\n", encoding="cp932")
+    order = (report, transfers) if report_first else (transfers, report)
+    results = [import_file(db_path, "pbr", "pbr", p) for p in order]
+    assert _balances(db_path)["BTC"] == Decimal("0.001")
     if report_first:
-        import_file(db_path, "pbr", "pbr", report)
-    sync_pbr_crawl(db_path, crawl_dir)
-    if not report_first:
-        result = import_file(db_path, "pbr", "pbr", report)
-        assert result.skip_reasons == {"interest_already_recorded": 1}
-    assert _balances(db_path)["BTC"] == Decimal("2.512")
+        assert results[1].replaced == 1
+    else:
+        assert results[1].skip_reasons == {"interest_already_recorded": 1}

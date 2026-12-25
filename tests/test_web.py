@@ -1401,6 +1401,16 @@ def test_prefs_default_and_roundtrip(client):
     assert client.get("/api/prefs").json()["prefs"]["include_daily_interest"] is False
 
 
+def test_prefs_tell_whether_daily_interest_matters(client):
+    """日次利息の設定は PBR Lending 固有なので、取引のある利用者にだけ出す。"""
+    assert client.get("/api/prefs").json()["has_pbr_data"] is False
+    client.post("/api/import/csv", json={
+        "exchange": "pbr", "filename": "transfers.csv",
+        "content_b64": _pbr_transfers_b64("2026-03-31,BTC,入庫,0.1,"),
+    })
+    assert client.get("/api/prefs").json()["has_pbr_data"] is True
+
+
 def test_prefs_unknown_key_rejected(client):
     r = client.put("/api/prefs", json={"prefs": {"nope": True}})
     assert r.status_code == 422

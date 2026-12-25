@@ -43,18 +43,7 @@ from ..sinks.summ_csv import to_summ_rows as _to_summ_rows_inner
 from ..sources.api.bybit import BybitApiSource
 from ..sources.bitcoin.keys import is_bitcoin_wallet, parse_wallet_spec
 from ..sources.csv_import import EXCHANGE_SOURCES
-from ..sources.jp.pbr_crawl import (
-    ENV_VAR as _PBR_CRAWL_ENV,
-    LEGACY_SOURCES as PBR_LEGACY_SOURCES,
-    SOURCE_ID as PBR_SOURCE_ID,
-    SYNC_FORMAT_VERSION,
-    PbrSyncError,
-    load_sync_state,
-    purge_pbr_crawl_year,
-    read_crawl_status,
-    resolve_crawl_dir,
-    sync_pbr_crawl,
-)
+from ..sources.jp.pbr_events import LINKED_SOURCES as _PBR_SOURCES
 from . import auth as cs_auth
 from .mcp_tokens import McpTokenError, McpTokenStore
 
@@ -157,14 +146,7 @@ _DEFAULT_PREFS: dict[str, Any] = {
     # PBR Lending の日次利息を残高・ポートフォリオ・エクスポートに含めるか。
     # 取引自体は常に取り込まれ、ここでは算入するかだけを切り替える。
     "include_daily_interest": True,
-    # PBR Lending クローラー連携の UI を出すか。
-    # None = 自動判定（その利用者に PBR のデータがあれば出す）。
-    # 全員が PBR Lending の口座を持つとは限らないので、既定では出さない。
-    "pbr_sync_enabled": None,
 }
-
-#: None（自動）を取りうる設定。bool へ丸めずに保存する。
-_TRISTATE_PREFS = frozenset({"pbr_sync_enabled"})
 
 _prefs_cache: dict[str, dict[str, Any]] = {}
 
@@ -196,16 +178,22 @@ def _save_prefs(db_path: str, prefs: dict[str, Any]) -> dict[str, Any]:
     """表示設定を保存してキャッシュを更新する。既知のキーのみ受け付ける。"""
     merged = dict(_load_prefs(db_path))
     for key in _DEFAULT_PREFS:
-        if key not in prefs:
-            continue
-        value = prefs[key]
-        # 三値の設定は None（自動）をそのまま残す
-        merged[key] = None if (key in _TRISTATE_PREFS and value is None) else bool(value)
+        if key in prefs:
+            merged[key] = bool(prefs[key])
     _prefs_cache[db_path] = merged
     _prefs_path(db_path).write_text(
         json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     return merged
+
+
+def _has_pbr_data(db_path: str) -> bool:
+    """PBR Lending の取引があるか。日次利息の設定は、ある利用者にだけ意味がある。"""
+    ledger = Ledger(db_path)
+    try:
+        return any(ledger.count(src) for src in _PBR_SOURCES)
+    finally:
+        ledger.close()
 
 
 def _excluded_labels(db_path: str) -> set[str]:
@@ -905,7 +893,8 @@ _EXCHANGE_LABELS: dict[str, str] = {
     "pbr": "PBR Lending（自動判定）",
     "pbr_lending": "PBR Lending（貸出日次レポート）",
     "pbr_transfers": "PBR Lending（入出金履歴）",
-    "pbr_crawl": "PBR Lending（クローラー同期）",
+    # 廃止した連携。以前の取り込み履歴の表示にだけ使う。
+    "pbr_crawl": "PBR Lending（旧クローラー同期）",
     "binance": "Binance（スポット）",
     "bybit": "Bybit（自動判別: 資金調達アカウント/UTA/入出金履歴）",
     "summ": "SUMM（取引レポート・ソースIDの口座の分）",
@@ -921,8 +910,7 @@ _IMPORT_EXCHANGE_ORDER: list[str] = [
 
 # UI のインポート選択肢には出さないが、内部・既存バッチ・CLI 用に登録は残す取引所。
 # PBR Lending は "pbr"（自動判定）に集約したため、個別形式は隠す。
-# pbr_crawl はファイルのアップロードではなく専用の同期ボタン（/api/sync/pbr）から使う。
-_HIDDEN_IMPORT_EXCHANGES: set[str] = {"pbr_lending", "pbr_transfers", "pbr_crawl"}
+_HIDDEN_IMPORT_EXCHANGES: set[str] = {"pbr_lending", "pbr_transfers"}
 
 
 def _import_exchanges() -> dict:
@@ -1866,211 +1854,6 @@ def _sync_all(
 
 
 # ---------------------------------------------------------------------------
-# PBR Lending クローラー連携
-# ---------------------------------------------------------------------------
-
-#: クローラーのビューア画面 URL（PBR パネルから新しいタブで開くリンク用）。
-#: 解決するのはユーザーのブラウザなので、本体が Docker 内でもホストの
-#: 127.0.0.1 に届く。
-_PBR_VIEWER_ENV = "PBR_VIEWER_URL"
-
-
-def _pbr_viewer_url() -> str | None:
-    """クローラーのビューア画面 URL。未設定なら None（タブを出さない）。
-
-    クラウドに置いた場合、クローラー操作はこのアプリの役目ではない
-    （クロールは手元の機械で行い、結果はファイル同期で届く）。既定値を
-    補わないことで、URL を書いたときだけタブが出る。
-    """
-    return os.environ.get(_PBR_VIEWER_ENV, "").strip() or None
-
-
-def _pbr_data_flags(db_path: str) -> tuple[bool, bool]:
-    """(PBR の取引があるか, クローラー連携を使ったことがあるか) を返す。
-
-    この 2 つは別物。公式の年間 CSV を取り込むだけの利用者は前者だけが真で、
-    クローラーは要らない。連携の UI を出すかは後者で判断する。
-    """
-    ledger = Ledger(db_path)
-    try:
-        from_crawl = bool(ledger.count(PBR_SOURCE_ID))
-        from_csv = any(ledger.count(src) for src in PBR_LEGACY_SOURCES)
-    finally:
-        ledger.close()
-    # 年次パージ後などで pbr_crawl が空でも、同期の記録があれば使っている。
-    synced_before = bool(load_sync_state(db_path).get("last_sync"))
-    return (from_crawl or from_csv), (from_crawl or synced_before)
-
-
-def _pbr_enabled(db_path: str, used_crawl: bool | None = None) -> bool:
-    """この利用者に PBR Lending クローラー連携の UI を出すか。
-
-    全員が PBR Lending の口座を持つわけではなく、口座があっても年次の公式 CSV を
-    取り込むだけならクローラーは要らない。そのため既定では出さない。
-    設定が未指定（None）のときは、クローラー連携を使った実績があるかで判断する
-    （以前から使っている利用者は設定し直さなくてよい）。
-    """
-    pref = _load_prefs(db_path).get("pbr_sync_enabled")
-    if pref is not None:
-        return bool(pref)
-    return _pbr_data_flags(db_path)[1] if used_crawl is None else used_crawl
-
-
-def _pbr_sync_status(db_path: str) -> dict:
-    """クロール結果の状態と最終同期の記録を返す。
-
-    連携が使えない・使わない場合もエラーにしない（UI 側が表示を落とす）。
-      available : サーバー側にクロール出力ディレクトリの設定があるか
-      enabled   : この利用者が連携を使うか（利用者ごとの設定）
-      configured: 両方満たすか。UI はこれでカードとタブの表示を決める
-    """
-    directory = resolve_crawl_dir()
-    state = load_sync_state(db_path)
-    last_sync = state.get("last_sync") or None
-    available = directory is not None
-    # has_pbr_data: PBR 固有の設定（日次利息の算入）を出すかの判断に使う。
-    # used_crawl : クローラー連携の UI を出すかの既定値の判断に使う。
-    has_pbr_data, used_crawl = _pbr_data_flags(db_path)
-    enabled = _pbr_enabled(db_path, used_crawl) if available else False
-
-    if not available or not enabled:
-        return {
-            "available": available, "enabled": enabled, "configured": False,
-            "has_pbr_data": has_pbr_data, "used_crawl": used_crawl,
-            "crawl_dir": None, "viewer_url": None,
-            "crawl": None, "last_sync": last_sync,
-            "last_purge": state.get("last_purge") or None,
-            "has_data": False, "blocked": False, "up_to_date": False,
-        }
-
-    crawl = read_crawl_status(directory)
-    synced = last_sync or {}
-    # 取り込み規則が変わっている場合は、同じ入力でも取り込み直す。
-    synced_format = synced.get("format_version", 1)
-    return {
-        "available": True,
-        "enabled": True,
-        "configured": True,
-        "has_pbr_data": has_pbr_data,
-        "used_crawl": used_crawl,
-        "crawl_dir": str(directory),
-        "viewer_url": _pbr_viewer_url(),
-        "crawl": crawl,
-        "last_sync": last_sync,
-        "last_purge": state.get("last_purge") or None,
-        # 取り込める材料があるか（クロール結果、または手動インポート）。
-        "has_data": crawl["has_data"],
-        # 自動取り込みを止めるべきか（クロールが異常終了 / ファイルが整定中）。
-        # 手動の同期ボタンはこれに関係なく実行できる。
-        "blocked": crawl["blocked"],
-        # 取り込み済みの内容と一致しているか。クロール結果と手動インポートの
-        # 両方の更新を指紋で見る。blocked とは独立（整定中でも内容が同じなら最新）。
-        "up_to_date": bool(
-            crawl["has_data"]
-            and synced.get("signature")
-            and synced["signature"] == crawl["signature"]
-            and synced_format >= SYNC_FORMAT_VERSION
-        ),
-    }
-
-
-#: 同期エラーコード → HTTP ステータス。
-#: 409 は「force で上書きできる」ことを意味する。
-#: 500 はサーバー側の環境の問題（利用者の操作では直せない）。
-_PBR_ERROR_STATUS = {
-    "not_configured": 422,
-    "artifact_missing": 422,
-    "artifact_invalid": 422,
-    "no_rows": 422,
-    "marker_missing": 409,
-    "unhealthy": 409,
-    "state_unwritable": 500,
-}
-
-
-def _pbr_sync_run(db_path: str, body: dict[str, Any],
-                  root: Path | None = None) -> dict:
-    """クロール結果を取り込む（対象期間を洗い替える）。
-
-    取り込みフォルダのフォルダ単位経路（sync_unit）を通すので、画面の一覧と
-    記録が食い違わない。対象は従来の PBR_CRAWL_DIR、無ければ入口内の pbr_crawl/。
-    """
-    force = bool(body.get("force"))
-    dry_run = bool(body.get("dry_run"))
-    directory = resolve_crawl_dir()
-    if directory is not None:
-        key, legacy = _PBR_LEGACY_KEY, [(PBR_SOURCE_ID, directory, _PBR_CRAWL_ENV)]
-    elif root is not None and (root / PBR_SOURCE_ID).is_dir():
-        key, legacy = _PBR_INBOX_KEY, []
-    else:
-        raise HTTPException(
-            status_code=_PBR_ERROR_STATUS["not_configured"],
-            detail=f"クロール出力ディレクトリが未設定です（環境変数 {_PBR_CRAWL_ENV}）。",
-        )
-    try:
-        return cs_inbox.sync_unit(
-            db_path, root, key, force=force, dry_run=dry_run, legacy_folders=legacy)
-    except PbrSyncError as e:
-        status = _PBR_ERROR_STATUS.get(e.code, 422)
-        detail = e.message
-        if status == 409:
-            detail += "（force を指定すると強制的に同期できます）"
-        raise HTTPException(status_code=status, detail=detail)
-
-
-# --- ファイル同期の相手登録（Syncthing） ---
-#
-# 同期するのはこのサーバーの PBR_CRAWL_DIR で、Syncthing もサーバーに 1 つ。
-# つまりサーバー全体の設定なので、システムキーと同じく管理者だけが操作する。
-
-def _pbr_syncthing_overview() -> dict:
-    """ペアリング画面に出す状態。未設定・未接続でも例外にしない。"""
-    directory = resolve_crawl_dir()
-    if directory is None:
-        return {"configured": False, "reachable": False,
-                "error": f"{_PBR_CRAWL_ENV} が未設定です。"}
-    return syncthing.overview(
-        syncthing.folder_path(str(directory)), "receiveonly")
-
-
-def _pbr_syncthing_pair(body: dict[str, Any]) -> dict:
-    """相手のデバイスを登録し、受信専用の同期フォルダを用意する。"""
-    directory = resolve_crawl_dir()
-    if directory is None:
-        raise HTTPException(
-            status_code=422, detail=f"{_PBR_CRAWL_ENV} が未設定です。")
-    device_id = (body.get("device_id") or "").strip()
-    if not device_id:
-        raise HTTPException(status_code=422, detail="デバイス ID を入力してください")
-    name = (body.get("name") or "PBRLending-History-Check").strip()
-    try:
-        # 受信側なので除外設定は入れない（送る側が何を送るかを決める）。
-        result = syncthing.pair(
-            device_id, name, path=syncthing.folder_path(str(directory)),
-            folder_type="receiveonly")
-    except syncthing.SyncthingError as e:
-        raise HTTPException(
-            status_code=422 if e.code == "invalid_device_id" else 502,
-            detail=e.message,
-        )
-    return {"ok": True, **result}
-
-
-def _pbr_syncthing_dismiss(body: dict[str, Any]) -> dict:
-    device_id = (body.get("device_id") or "").strip()
-    if not device_id:
-        raise HTTPException(status_code=422, detail="デバイス ID を指定してください")
-    try:
-        syncthing.dismiss_pending_device(device_id)
-    except syncthing.SyncthingError as e:
-        raise HTTPException(
-            status_code=422 if e.code == "invalid_device_id" else 502,
-            detail=e.message,
-        )
-    return {"ok": True}
-
-
-# ---------------------------------------------------------------------------
 # 取り込みフォルダ（inbox）
 #
 # IMPORT_DIR/<exchange>/<file> に置かれた取引履歴ファイルを台帳へ反映する。
@@ -2081,68 +1864,38 @@ def _pbr_syncthing_dismiss(body: dict[str, Any]) -> dict:
 
 _SYNCTHING_INBOX_PATH_ENV = "SYNCTHING_INBOX_PATH"
 
-#: 従来の PBR クローラー連携のフォルダ単位キー（inbox_files.path）
-_PBR_LEGACY_KEY = f"{PBR_SOURCE_ID}/@{_PBR_CRAWL_ENV}"
-_PBR_INBOX_KEY = f"{PBR_SOURCE_ID}/"
-
-
-def _legacy_folders(db_path: str) -> list:
-    """入口の外にあるフォルダ単位: 従来の PBR_CRAWL_DIR。
-
-    サーバー共通の設定なので、連携を使う利用者（pbr_sync_enabled または使った実績）
-    にだけ付ける。全員に付けると同じクロール結果が全員の台帳に入ってしまう。
-    """
-    directory = resolve_crawl_dir()
-    if directory is None or not _pbr_enabled(db_path):
-        return []
-    return [(PBR_SOURCE_ID, directory, _PBR_CRAWL_ENV)]
-
 
 def _inbox_status(
     db_path: str, root: Path | None, *, name: str | None, multi_user: bool,
-    poller: "cs_inbox.InboxPoller | None", legacy: list | None = None,
+    poller: "cs_inbox.InboxPoller | None",
 ) -> dict:
-    """取り込みフォルダの状態。未設定でもエラーにしない（UI が表示を落とす）。
-
-    入口（IMPORT_DIR）が無くても、従来の PBR_CRAWL_DIR があればその 1 行は返す。
-    """
-    legacy = legacy or []
+    """取り込みフォルダの状態。未設定でもエラーにしない（UI が表示を落とす）。"""
     base = {
         "configured": root is not None,
-        "legacy_configured": bool(legacy),
         "multi_user": multi_user,
         "inbox_name": name,
         "exchanges": cs_inbox.exchange_keys(),
-        "folder_exchanges": cs_inbox.folder_exchange_keys(),
         "exchange_labels": {
-            k: _EXCHANGE_LABELS.get(k, k)
-            for k in (*cs_inbox.exchange_keys(), *cs_inbox.folder_exchange_keys())
+            k: _EXCHANGE_LABELS.get(k, k) for k in cs_inbox.exchange_keys()
         },
         "settle_seconds": cs_inbox.SETTLE_SECONDS,
         "max_file_mb": cs_inbox.MAX_FILE_BYTES // (1024 * 1024),
         "poller": poller.info() if poller is not None else None,
     }
-    if root is None and not legacy:
+    if root is None:
         return {**base, "root": None, "files": [], "counts": {}}
     mkdir_error: str | None = None
-    if root is not None:
-        try:
-            root.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            mkdir_error = f"{root}: {e.strerror or e}"
-    st = cs_inbox.status(db_path, root, legacy_folders=legacy)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        mkdir_error = f"{root}: {e.strerror or e}"
+    st = cs_inbox.status(db_path, root)
     return {**base, **st, "mkdir_error": mkdir_error}
 
 
-def _inbox_sync(db_path: str, root: Path | None, body: dict[str, Any],
-                legacy: list | None = None) -> dict:
-    """今すぐ走査する。
-
-    body.paths を渡すとそのファイルは内容が同じでも入れ直す。
-    body.force はフォルダ単位（PBR クローラー）のブロック状態を無視して取り込む。
-    """
-    legacy = legacy or []
-    if root is None and not legacy:
+def _inbox_sync(db_path: str, root: Path | None, body: dict[str, Any]) -> dict:
+    """今すぐ走査する。body.paths を渡すとそのファイルは内容が同じでも入れ直す。"""
+    if root is None:
         raise HTTPException(
             status_code=422,
             detail=f"取り込みフォルダが未設定です（環境変数 {cs_inbox.IMPORT_DIR_ENV}）。",
@@ -2150,25 +1903,21 @@ def _inbox_sync(db_path: str, root: Path | None, body: dict[str, Any],
     paths = body.get("paths") or ([body["path"]] if body.get("path") else [])
     return cs_inbox.sync_inbox(
         db_path, root, dry_run=bool(body.get("dry_run")),
-        retry={str(p) for p in paths}, force=bool(body.get("force")),
-        legacy_folders=legacy,
+        retry={str(p) for p in paths},
     )
 
 
-def _inbox_retry(db_path: str, root: Path | None, body: dict[str, Any],
-                 legacy: list | None = None) -> dict:
+def _inbox_retry(db_path: str, root: Path | None, body: dict[str, Any]) -> dict:
     path = (body.get("path") or "").strip()
     if not path:
         raise HTTPException(status_code=422, detail="path を指定してください")
-    report = _inbox_sync(db_path, root, {"paths": [path], "force": body.get("force")}, legacy)
+    report = _inbox_sync(db_path, root, {"paths": [path]})
     error = next((e for e in report["errors"] if e["path"] == path), None)
-    blocked = next((b for b in report["blocked"] if b["path"] == path), None)
     return {
-        "ok": error is None and blocked is None,
+        "ok": error is None,
         "path": path,
         "imported": path in report["imported"] or path in report["replaced"],
-        "error": (error or blocked or {}).get("message"),
-        "blocked": blocked is not None,
+        "error": (error or {}).get("message"),
         "report": report,
     }
 
@@ -2225,16 +1974,18 @@ def _inbox_syncthing_pair(root: Path | None, name: str | None, body: dict[str, A
     return {"ok": True, **result}
 
 
-def _pbr_purge(db_path: str, body: dict[str, Any]) -> dict:
-    """指定年のクロール由来データを削除する（公式CSVへの移行時）。"""
-    raw_year = body.get("year")
+def _inbox_syncthing_dismiss(body: dict[str, Any]) -> dict:
+    device_id = (body.get("device_id") or "").strip()
+    if not device_id:
+        raise HTTPException(status_code=422, detail="デバイス ID を指定してください")
     try:
-        year = int(raw_year)
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=422, detail="年を指定してください")
-    if not 2000 <= year <= 2100:
-        raise HTTPException(status_code=422, detail=f"対象外の年です: {year}")
-    return purge_pbr_crawl_year(db_path, year)
+        syncthing.dismiss_pending_device(device_id)
+    except syncthing.SyncthingError as e:
+        raise HTTPException(
+            status_code=422 if e.code == "invalid_device_id" else 502,
+            detail=e.message,
+        )
+    return {"ok": True}
 
 
 _RANGE_DAYS: dict[str, int | None] = {
@@ -2546,8 +2297,7 @@ def create_app(
     async def _lifespan(_app: FastAPI):
         poller = _inbox_state.get("poller")
         if (poller is not None and cs_inbox.poll_seconds() > 0
-                and (cs_inbox.resolve_import_dir() is not None
-                     or resolve_crawl_dir() is not None)):
+                and cs_inbox.resolve_import_dir() is not None):
             poller.interval = cs_inbox.poll_seconds()
             if not poller.start():
                 logging.getLogger("crypto_summary.inbox").info(
@@ -2642,29 +2392,24 @@ def create_app(
             import_dir = cs_inbox.resolve_import_dir()
             name = (_inbox_registry.ensure(user["sub"], user.get("email"))
                     if import_dir is not None else _inbox_registry.name_for(user["sub"]))
-            db = str(_data_dir_path / f"{user['sub']}.db")
             return {
-                "db": db,
+                "db": str(_data_dir_path / f"{user['sub']}.db"),
                 "root": (import_dir / name) if (import_dir is not None and name) else None,
                 "name": name,
                 "user": user,
-                "legacy": _legacy_folders(db),
             }
 
-        def inbox_roots() -> list[tuple]:
-            """ポーラが見る入口。入口名のある利用者と、従来の PBR 連携を使う利用者。"""
+        def inbox_roots() -> list[tuple[str, Path]]:
+            """ポーラが見る入口（台帳があり、入口名の決まっている利用者）。"""
             import_dir = cs_inbox.resolve_import_dir()
-            names = {e["sub"]: e["name"] for e in _inbox_registry.entries()}
-            out: list[tuple] = []
-            for db_file in sorted(_data_dir_path.glob("*.db")):
-                sub = db_file.stem
-                if not cs_auth._SUB_RE.match(sub):
-                    continue
-                name = names.get(sub)
-                root = (import_dir / name) if (import_dir is not None and name) else None
-                legacy = _legacy_folders(str(db_file))
-                if root is not None or legacy:
-                    out.append((str(db_file), root, legacy))
+            if import_dir is None:
+                return []
+            out: list[tuple[str, Path]] = []
+            for entry in _inbox_registry.entries():
+                sub = entry["sub"]
+                db_file = _data_dir_path / f"{sub}.db"
+                if cs_auth._SUB_RE.match(sub) and db_file.exists():
+                    out.append((str(db_file), import_dir / entry["name"]))
             return out
 
         def inbox_root_for_admin(inbox_name: str | None, admin: dict) -> tuple[Path | None, str | None]:
@@ -2724,14 +2469,11 @@ def create_app(
 
         def inbox_ctx() -> dict:  # type: ignore[misc]
             return {"db": _fixed_db, "root": cs_inbox.resolve_import_dir(),
-                    "name": None, "user": None, "legacy": _legacy_folders(_fixed_db)}
+                    "name": None, "user": None}
 
-        def inbox_roots() -> list[tuple]:
+        def inbox_roots() -> list[tuple[str, Path]]:
             import_dir = cs_inbox.resolve_import_dir()
-            legacy = _legacy_folders(_fixed_db)
-            if import_dir is None and not legacy:
-                return []
-            return [(_fixed_db, import_dir, legacy)]
+            return [] if import_dir is None else [(_fixed_db, import_dir)]
 
         def inbox_root_for_admin(inbox_name: str | None, admin: dict) -> tuple[Path | None, str | None]:
             return cs_inbox.resolve_import_dir(), None
@@ -2918,16 +2660,15 @@ def create_app(
     @app.get("/api/inbox/status")
     def inbox_status(ctx: dict = Depends(inbox_ctx)) -> dict:
         return _inbox_status(ctx["db"], ctx["root"], name=ctx["name"],
-                             multi_user=multi_user, poller=_inbox_poller,
-                             legacy=ctx["legacy"])
+                             multi_user=multi_user, poller=_inbox_poller)
 
     @app.post("/api/inbox/sync")
     def inbox_sync(body: dict[str, Any], ctx: dict = Depends(inbox_ctx)) -> dict:
-        return _inbox_sync(ctx["db"], ctx["root"], body, ctx["legacy"])
+        return _inbox_sync(ctx["db"], ctx["root"], body)
 
     @app.post("/api/inbox/files/retry")
     def inbox_retry(body: dict[str, Any], ctx: dict = Depends(inbox_ctx)) -> dict:
-        return _inbox_retry(ctx["db"], ctx["root"], body, ctx["legacy"])
+        return _inbox_retry(ctx["db"], ctx["root"], body)
 
     @app.post("/api/inbox/files/forget")
     def inbox_forget(body: dict[str, Any], ctx: dict = Depends(inbox_ctx)) -> dict:
@@ -2971,37 +2712,7 @@ def create_app(
     @app.post("/api/inbox/syncthing/dismiss")
     def inbox_syncthing_dismiss(body: dict[str, Any],
                                 admin: dict = Depends(require_admin)) -> dict:
-        return _pbr_syncthing_dismiss(body)
-
-    @app.get("/api/sync/pbr/status")
-    def pbr_sync_status(db: str = Depends(get_db_path)) -> dict:
-        return _pbr_sync_status(db)
-
-    # 互換エイリアス: 取り込みフォルダのフォルダ単位経路を通して同期する。
-    @app.post("/api/sync/pbr")
-    def pbr_sync(body: dict[str, Any], ctx: dict = Depends(inbox_ctx)) -> dict:
-        return _pbr_sync_run(ctx["db"], body, ctx["root"])
-
-    @app.post("/api/sync/pbr/purge")
-    def pbr_sync_purge(body: dict[str, Any], db: str = Depends(get_db_path)) -> dict:
-        return _pbr_purge(db, body)
-
-    # ファイル同期の相手登録。サーバー全体の設定なので管理者だけ。
-    @app.get("/api/sync/pbr/syncthing")
-    def pbr_syncthing(admin: dict = Depends(require_admin)) -> dict:
-        return _pbr_syncthing_overview()
-
-    @app.post("/api/sync/pbr/syncthing/pair")
-    def pbr_syncthing_pair(
-        body: dict[str, Any], admin: dict = Depends(require_admin)
-    ) -> dict:
-        return _pbr_syncthing_pair(body)
-
-    @app.post("/api/sync/pbr/syncthing/dismiss")
-    def pbr_syncthing_dismiss(
-        body: dict[str, Any], admin: dict = Depends(require_admin)
-    ) -> dict:
-        return _pbr_syncthing_dismiss(body)
+        return _inbox_syncthing_dismiss(body)
 
     @app.get("/api/system-keys")
     def get_system_keys(admin: dict = Depends(require_admin)) -> dict:
@@ -3117,7 +2828,8 @@ def create_app(
 
     @app.get("/api/prefs")
     def get_prefs(db: str = Depends(get_db_path)) -> dict:
-        return {"prefs": _load_prefs(db)}
+        # has_pbr_data: 日次利息の設定（PBR Lending 固有）を画面に出すかの判断に使う
+        return {"prefs": _load_prefs(db), "has_pbr_data": _has_pbr_data(db)}
 
     @app.put("/api/prefs")
     def put_prefs(body: dict[str, Any], db: str = Depends(get_db_path)) -> dict:
