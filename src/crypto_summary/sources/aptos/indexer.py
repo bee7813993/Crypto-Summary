@@ -93,6 +93,12 @@ _DRAIN_LIMIT = 1000
 # version を _in で並べて問い合わせるときの 1 回あたりの上限
 _IN_BATCH = 100
 _RATE_LIMIT_SLEEP = 0.2
+# タイムアウト・接続断・サーバエラー時の試行回数（初回を含む）。
+# Indexer は 1 回の問い合わせを 10 秒で打ち切って 408 を返す。同じ問い合わせが
+# すぐ返ることも打ち切られることもあるため、1 回の失敗では諦めない。
+_MAX_ATTEMPTS = 3
+# リトライ前の待機秒数（2 回目・3 回目…の順に使い、足りなければ最後の値を繰り返す）。
+_RETRY_WAIT = (2.0, 5.0)
 
 # スポンサー付き取引（ガス代を送信元以外が払う）の署名種別
 _FEE_PAYER_SIGNATURE = "fee_payer_signature"
@@ -495,17 +501,47 @@ class AptosIndexerSource:
     # ------------------------------------------------------------------
 
     def _graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
-        """GraphQL を 1 回投げて data を返す。"""
+        """GraphQL を投げて data を返す。一時的な失敗はリトライする。
+
+        リトライするのはタイムアウト（408 / 504 を含む）・接続断・5xx だけ。
+        認証エラーは待っても変わらず、レート制限（429）は 300 秒の窓が明けるまで
+        解けないので、どちらもすぐ例外にする。
+        """
+        last_error = ""
+        for attempt in range(_MAX_ATTEMPTS):
+            if attempt:
+                time.sleep(_RETRY_WAIT[min(attempt - 1, len(_RETRY_WAIT) - 1)])
+            try:
+                resp = self._send(query, variables)
+            except httpx.TransportError as e:  # タイムアウト・接続断など
+                last_error = str(e) or type(e).__name__
+                continue
+            if resp.status_code == 408 or resp.status_code >= 500:
+                last_error = f"HTTP {resp.status_code}: {_server_message(resp)}"
+                continue
+            return self._parse(resp)
+        raise RuntimeError(
+            f"Aptos Indexer から応答を得られませんでした（{_MAX_ATTEMPTS} 回試行）: "
+            f"{last_error}\n"
+            "  Indexer 側の応答が一時的に遅いか、接続が不安定な可能性があります。\n"
+            "  時間をおいて再実行してください。"
+        )
+
+    def _send(self, query: str, variables: dict[str, Any]) -> httpx.Response:
+        """GraphQL を 1 回投げる。"""
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         time.sleep(_RATE_LIMIT_SLEEP)
-        resp = httpx.post(
+        return httpx.post(
             _ENDPOINT,
             json={"query": query, "variables": variables},
             headers=headers,
             timeout=self.timeout,
         )
+
+    def _parse(self, resp: httpx.Response) -> dict[str, Any]:
+        """応答から data を取り出す。待っても直らないエラーは例外にする。"""
         if resp.status_code in (401, 403):
             # サーバーの言い分（例: "Unauthorized: API key not found"）をそのまま見せる。
             # 握りつぶすと「キーが違う」のか「キーが届いていない」のか切り分けられない。
@@ -525,11 +561,6 @@ class AptosIndexerSource:
                 "  APIキーなしの匿名アクセスは IP 単位で厳しく制限されます。\n"
                 "  .env に APTOS_API_KEY を設定してください（無料）: https://geomi.dev"
             )
-        if resp.status_code in (408, 504):
-            raise RuntimeError(
-                "Aptos Indexer がタイムアウトしました（アクティビティが極端に多いアドレス）。\n"
-                "  時間をおいて再実行してください。"
-            )
         resp.raise_for_status()
         data = resp.json()
         if data.get("errors"):
@@ -537,7 +568,7 @@ class AptosIndexerSource:
         return data.get("data") or {}
 
     def _post(self, query: str, variables: dict[str, Any]) -> list[dict[str, Any]]:
-        """GraphQL を 1 回投げて fungible_asset_activities の配列を返す。"""
+        """GraphQL を投げて fungible_asset_activities の配列を返す。"""
         return self._graphql(query, variables).get("fungible_asset_activities") or []
 
     def _request(self, from_version: int) -> list[dict[str, Any]]:
