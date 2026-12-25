@@ -5,6 +5,7 @@ Aptos ウォレット取引の分類ロジックとアドレス正規化を検�
 import json
 from decimal import Decimal
 
+import httpx
 import pytest
 
 import crypto_summary.sources.aptos.indexer as indexer_mod
@@ -396,6 +397,66 @@ def test_rate_limit_error_reports_server_reason(monkeypatch):
                {"errors": [{"message": "Per anonymous IP rate limit exceeded."}]})
     with pytest.raises(RuntimeError, match="rate limit exceeded"):
         AptosIndexerSource("aptos", WALLET).fetch_all()
+
+
+_TIMEOUT_BODY = {"errors": [{"message": "Request Timed Out: Upstream took longer"}]}
+
+
+def _script_http(monkeypatch, *steps):
+    """httpx.post が steps を順に返す（例外なら投げる）。(呼び出し回数, 待機秒) を記録する。"""
+    remaining = list(steps)
+    calls: list[int] = []
+    sleeps: list[float] = []
+
+    def fake_post(*a, **kw):
+        calls.append(1)
+        step = remaining.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return _FakeResponse(*step)
+
+    monkeypatch.setattr(indexer_mod.time, "sleep", sleeps.append)
+    monkeypatch.setattr(indexer_mod.httpx, "post", fake_post)
+    return calls, sleeps
+
+
+@pytest.mark.parametrize("failure", [
+    (408, _TIMEOUT_BODY),
+    (504, _TIMEOUT_BODY),
+    (502, {"message": "Bad Gateway"}),
+    httpx.ReadTimeout("timed out"),
+    httpx.ConnectError("connection refused"),
+])
+def test_transient_failure_is_retried(monkeypatch, failure):
+    """一時的な失敗のあとに成功すれば、同期は失敗しない。"""
+    ok = (200, {"data": {"fungible_asset_activities": [{"event_index": 1}]}})
+    calls, sleeps = _script_http(monkeypatch, failure, failure, ok)
+    assert AptosIndexerSource("aptos", WALLET)._request(0) == [{"event_index": 1}]
+    assert len(calls) == 3
+    # 毎回の間隔に加えて、再試行の前は間隔を広げて待つ
+    assert [s for s in sleeps if s >= 1] == list(indexer_mod._RETRY_WAIT)
+
+
+def test_timeout_error_blames_indexer_not_the_address(monkeypatch):
+    """試行を使い切ったら、アドレスではなく Indexer 側の遅延として伝える。"""
+    calls, _ = _script_http(
+        monkeypatch, *[(408, _TIMEOUT_BODY)] * indexer_mod._MAX_ATTEMPTS)
+    with pytest.raises(RuntimeError) as e:
+        AptosIndexerSource("aptos", WALLET).fetch_all()
+    msg = str(e.value)
+    assert len(calls) == indexer_mod._MAX_ATTEMPTS
+    assert "Request Timed Out" in msg
+    assert "Indexer 側の応答が一時的に遅い" in msg
+    assert "極端に多い" not in msg
+
+
+@pytest.mark.parametrize("status", [401, 429])
+def test_permanent_failure_is_not_retried(monkeypatch, status):
+    """認証エラーとレート制限は、すぐ投げ直しても変わらないので 1 回で諦める。"""
+    calls, _ = _script_http(monkeypatch, (status, {"errors": [{"message": "no"}]}))
+    with pytest.raises(RuntimeError):
+        AptosIndexerSource("aptos", WALLET)._request(0)
+    assert len(calls) == 1
 
 
 def test_masked_key_shows_type_and_length_only():
