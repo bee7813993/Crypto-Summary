@@ -70,7 +70,7 @@ crypto-summary [--db PATH] <command> [options]
 | `show` | 取引履歴を表示する |
 | `import` | 取引所CSVを取り込む |
 | `import-wallet` | Arbiscan CSVを取り込む（EVM ウォレット） |
-| `fetch` | 取引所APIから最新データを取得する（bitFlyer / Bybit） |
+| `fetch` | 取引所APIから最新データを取得する（bitFlyer / Bybit / GMOコイン） |
 | `fetch-wallet` | ブロックチェーンAPIから取引履歴を取得する（EVM / Solana / Aptos） |
 | `add` | 手動でトランザクションを1件追加する |
 | `remove` | トランザクションを削除する |
@@ -365,7 +365,7 @@ crypto-summary import-wallet \
 
 ---
 
-## fetch — 取引所API取得（bitFlyer / Bybit）
+## fetch — 取引所API取得（bitFlyer / Bybit / GMOコイン）
 
 ```
 crypto-summary fetch [--exchange EXCHANGE] [--source-id ID] \
@@ -386,6 +386,10 @@ crypto-summary fetch --exchange bitflyer
 # 直接指定
 crypto-summary fetch --exchange bybit --api-key xxx --api-secret yyy
 ```
+
+GMOコイン（`--exchange gmo`）で取れる売買は直近 1 日分だけ。取引レポート CSV を取り込んだ口座と
+同じ `--source-id` を付けると、CSV にある取引は飛ばす。登録済みの口座は Web サーバーが
+自動でも同期する（`API_SYNC_INTERVAL_HOURS`）。
 
 ---
 
@@ -667,6 +671,8 @@ crypto-summary account remove-api --source-id ID
 |---|---|
 | `COINGECKO_API_KEY` | CoinGecko Demo APIキー（任意。設定するとレート制限が緩和される） |
 | `BITFLYER_API_KEY` / `BITFLYER_API_SECRET` | bitFlyer API（読み取り専用） |
+| `GMO_API_KEY` / `GMO_API_SECRET` | GMOコイン API（参照系の機能のみ） |
+| `API_SYNC_INTERVAL_HOURS` | GMOコインの口座を Web サーバーが自動で同期する間隔（時間。既定 6、`0` で無効。24 未満にする） |
 | `ETHERSCAN_API_KEY` | Etherscan V2 APIキー（EVM ウォレット取得用） |
 | `HELIUS_API_KEY` | Helius APIキー（Solana ウォレット取得用） |
 | `APTOS_API_KEY` | Aptos Indexer APIキー（Aptos ウォレット取得用・任意） |

@@ -1745,12 +1745,13 @@ def export_cmd(
 # fetch (API)
 # ---------------------------------------------------------------------------
 
-_API_EXCHANGES = ["bitflyer", "bybit"]
+_API_EXCHANGES = ["bitflyer", "bybit", "gmo"]
 
 # 取引所ごとの APIキー/シークレットを読む環境変数名
 _API_ENV: dict[str, tuple[str, str]] = {
     "bitflyer": ("BITFLYER_API_KEY", "BITFLYER_API_SECRET"),
     "bybit": ("BYBIT_API_KEY", "BYBIT_API_SECRET"),
+    "gmo": ("GMO_API_KEY", "GMO_API_SECRET"),
 }
 
 # .env.example のプレースホルダ値（コピーしたまま起動した場合の誤認識を防ぐ）。
@@ -1802,7 +1803,7 @@ def fetch_cmd(
         crypto-summary fetch --source-id mybybit
       その場で指定 / 環境変数:
         crypto-summary fetch --exchange bybit --api-key ... --api-secret ...
-        （または .env: BYBIT_API_KEY/SECRET, BITFLYER_API_KEY/SECRET）
+        （または .env: BYBIT_API_KEY/SECRET, BITFLYER_API_KEY/SECRET, GMO_API_KEY/SECRET）
     """
     if not exchange and not source_id:
         console.print("[red]エラー:[/red] --exchange か --source-id のいずれかを指定してください。")
@@ -1858,6 +1859,8 @@ def fetch_cmd(
         _fetch_bitflyer(ctx, sid, api_key, api_secret)
     elif exchange == "bybit":
         _fetch_bybit(ctx, sid, api_key, api_secret, category)
+    elif exchange == "gmo":
+        _fetch_gmo(ctx, sid, api_key, api_secret)
     else:
         console.print(f"[red]エラー:[/red] 未対応の取引所です: {exchange}")
         raise click.Abort()
@@ -1923,6 +1926,24 @@ def _fetch_bybit(
         raise click.Abort()
 
     _save_fetched(ctx, source_id, "Bybit", txs)
+
+
+def _fetch_gmo(
+    ctx: click.Context, source_id: str, api_key: str, api_secret: str
+) -> None:
+    from .core.api_sync import sync_gmo
+
+    console.print(f"Fetching [cyan]GMOコイン[/cyan] as [bold]{source_id}[/bold] ...")
+    try:
+        r = sync_gmo(ctx.obj["db"], source_id, api_key, api_secret)
+    except Exception as e:
+        console.print(f"[red]API エラー:[/red] {e}")
+        raise click.Abort()
+
+    console.print(
+        f"[green]✓[/green] {r['fetched']} 件取得  |  [green]+{r['imported']} new[/green]")
+    for w in r["warnings"]:
+        console.print(f"[yellow]⚠ {w}[/yellow]")
 
 
 # ---------------------------------------------------------------------------

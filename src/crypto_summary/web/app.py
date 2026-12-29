@@ -31,6 +31,7 @@ from ..core.models import CanonicalTx, TxType
 from ..core.portfolio import assets_in_range, balances_as_of, daily_balances
 from ..core.price_history import fetch_price_history
 from ..core.prices import COINGECKO_IDS, SUPPORTED_CURRENCIES, _coingecko_api_key, fetch_coin_icons, fetch_prices
+from ..core import api_sync
 from ..core import inbox as cs_inbox
 from ..core import syncthing
 from ..core.importer import FileImportError, import_file
@@ -330,6 +331,9 @@ def _summary(db_path: str, currency: str) -> dict:
     # 1件も取れなければ null。0 と「判らない」は別物なので 0 は入れない。
     prev_values = [Decimal(a["prev_value"]) for a in assets if a["prev_value"] is not None]
     total_prev = str(sum(prev_values, Decimal("0"))) if prev_values else None
+
+    # 取得できていない期間があると残高そのものが実際と違いうる
+    warnings.extend(_api_gap_warnings(db_path))
 
     return {
         "currency": currency,
@@ -1097,7 +1101,26 @@ def _export_csv(
 # API連携対応取引所。
 _API_EXCHANGE_LABELS: dict[str, str] = {
     "bybit": "Bybit",
+    "gmo": "GMOコイン",
 }
+
+
+def _api_gap_warnings(db_path: str) -> list[str]:
+    """API では取れなかった期間がある口座の警告（取引レポート CSV が入ると消える）。"""
+    accounts = [a for a in SecretStore(db_path).list_accounts()
+                if a["exchange"] in api_sync.AUTO_SYNC]
+    if not accounts:
+        return []
+    groups = _load_groups(db_path)
+    ledger = Ledger(db_path)
+    try:
+        return [
+            f"{_display_name(a['source_id'], groups)}: {w}"
+            for a in accounts
+            for w in api_sync.sync_status(ledger, a["source_id"])["gap_warnings"]
+        ]
+    finally:
+        ledger.close()
 
 
 def _list_account_apis(db_path: str) -> dict:
@@ -1105,6 +1128,16 @@ def _list_account_apis(db_path: str) -> dict:
     accounts = store.list_accounts()
     for a in accounts:
         a["exchange_label"] = _API_EXCHANGE_LABELS.get(a["exchange"], a["exchange"])
+    if any(a["exchange"] in api_sync.AUTO_SYNC for a in accounts):
+        every = api_sync.auto_interval()
+        ledger = Ledger(db_path)
+        try:
+            for a in accounts:
+                if a["exchange"] in api_sync.AUTO_SYNC:
+                    a.update(api_sync.sync_status(ledger, a["source_id"]))
+                    a["auto_sync_hours"] = every.total_seconds() / 3600 if every else None
+        finally:
+            ledger.close()
     return {"accounts": accounts}
 
 
@@ -1149,6 +1182,13 @@ def _sync_account_api(db_path: str, source_id: str) -> dict:
         raise HTTPException(status_code=404, detail="登録が見つかりません")
 
     exchange = creds["exchange"]
+    if exchange == "gmo":
+        try:
+            return api_sync.sync_gmo(db_path, source_id, creds["api_key"], creds["api_secret"])
+        except api_sync.ApiSyncBusy as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"GMOコイン API エラー: {e}")
 
     ledger = Ledger(db_path)
     try:
@@ -2291,7 +2331,7 @@ def create_app(
     # 取り込みフォルダのポーラ。IMPORT_DIR が設定され、間隔が 0 でないときだけ
     # サーバーの起動時に走り出す（テストの TestClient は with で使わない限り
     # 起動イベントが走らないので、スレッドも立たない）。
-    _inbox_state: dict[str, Any] = {"poller": None, "mcp": None}
+    _inbox_state: dict[str, Any] = {"poller": None, "api_poller": None, "mcp": None}
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -2302,6 +2342,11 @@ def create_app(
             if not poller.start():
                 logging.getLogger("crypto_summary.inbox").info(
                     "inbox poller not started: %s", poller.reason)
+        # 直近分しか返さない取引所（GMOコイン）の自動同期。対象の口座が無ければ何もしない
+        api_poller = _inbox_state.get("api_poller")
+        if api_poller is not None and not api_poller.start():
+            logging.getLogger("crypto_summary.api_sync").info(
+                "api sync poller not started: %s", api_poller.reason)
         # MCP の受け口（/mcp）は SDK のセッションマネージャーが動いていないと
         # 要求を処理できない。/mcp はマウントではなくルートとして置くので、
         # SDK 側の lifespan は走らない — ここで回す（読み取り用と書き込み用の 2 つ）。
@@ -2311,8 +2356,9 @@ def create_app(
                     await stack.enter_async_context(mcp_server.session_manager.run())
                 yield
         finally:
-            if poller is not None:
-                poller.stop()
+            for p in (poller, api_poller):
+                if p is not None:
+                    p.stop()
 
     app = FastAPI(
         title="Crypto-Summary",
@@ -2412,6 +2458,16 @@ def create_app(
                     out.append((str(db_file), import_dir / entry["name"]))
             return out
 
+        def ledger_paths() -> list[str]:
+            """API 口座を登録している利用者の台帳（自動同期が見る）。"""
+            out: list[str] = []
+            for f in sorted(_data_dir_path.glob("*.secrets.json")):
+                sub = f.name.removesuffix(".secrets.json")
+                db_file = _data_dir_path / f"{sub}.db"
+                if cs_auth._SUB_RE.fullmatch(sub) and db_file.exists():
+                    out.append(str(db_file))
+            return out
+
         def inbox_root_for_admin(inbox_name: str | None, admin: dict) -> tuple[Path | None, str | None]:
             """管理者が Syncthing を設定する入口。未指定なら管理者自身の入口。"""
             import_dir = cs_inbox.resolve_import_dir()
@@ -2475,6 +2531,9 @@ def create_app(
             import_dir = cs_inbox.resolve_import_dir()
             return [] if import_dir is None else [(_fixed_db, import_dir)]
 
+        def ledger_paths() -> list[str]:
+            return [_fixed_db]
+
         def inbox_root_for_admin(inbox_name: str | None, admin: dict) -> tuple[Path | None, str | None]:
             return cs_inbox.resolve_import_dir(), None
 
@@ -2484,6 +2543,12 @@ def create_app(
     )
     _inbox_state["poller"] = _inbox_poller
     app.state.inbox_poller = _inbox_poller
+
+    _auto_every = api_sync.auto_interval()
+    if _auto_every is not None:
+        _inbox_state["api_poller"] = api_sync.ApiSyncPoller(
+            ledger_paths, _auto_every, lock_path=Path(_base_dir) / ".api_sync.lock")
+    app.state.api_sync_poller = _inbox_state["api_poller"]
 
     # ------------------------------------------------------------------
     # API ルート（すべて get_db_path 依存で db パスを取得する）

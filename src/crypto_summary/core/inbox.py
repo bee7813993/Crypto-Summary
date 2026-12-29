@@ -40,6 +40,7 @@ from typing import Any, Callable
 
 from .importer import FileImportError, import_file, import_lock
 from .ledger import Ledger
+from .poller import BackgroundPoller
 
 log = logging.getLogger("crypto_summary.inbox")
 
@@ -551,66 +552,17 @@ class InboxRegistry:
 RootsProvider = Callable[[], list[tuple[str, Path]]]
 
 
-class InboxPoller:
-    """一定間隔で全入口を走査するバックグラウンドスレッド。
+class InboxPoller(BackgroundPoller):
+    """一定間隔で全入口を走査するバックグラウンドスレッド。"""
 
-    複数プロセス（uvicorn のワーカー）で同じディレクトリを見る構成に備え、
-    lock_path の排他ロックを取れた 1 プロセスだけが走る。
-    """
+    thread_name = "inbox-poller"
+    busy_reason = "別のプロセスが走査しています"
 
     def __init__(self, roots: RootsProvider, interval: int,
                  lock_path: Path | None = None) -> None:
+        super().__init__(interval, lock_path)
         self.roots = roots
-        self.interval = max(1, int(interval))
-        self.lock_path = lock_path
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._lock_fh = None
-        self.active = False
-        self.reason: str | None = None
-        self.last_run: str | None = None
         self.last_results: dict[str, dict[str, Any]] = {}  # root → report
-        self.runs = 0
-
-    def _acquire_lock(self) -> bool:
-        if self.lock_path is None:
-            return True
-        try:
-            import fcntl
-        except ImportError:  # Windows: ロック無しで動かす
-            return True
-        try:
-            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-            fh = open(self.lock_path, "a+")
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            self.reason = "別のプロセスが走査しています"
-            return False
-        self._lock_fh = fh
-        return True
-
-    def start(self) -> bool:
-        if self._thread is not None:
-            return self.active
-        if not self._acquire_lock():
-            return False
-        self.active = True
-        self._thread = threading.Thread(target=self._loop, name="inbox-poller", daemon=True)
-        self._thread.start()
-        return True
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-            self._thread = None
-        if self._lock_fh is not None:
-            try:
-                self._lock_fh.close()
-            except OSError:
-                pass
-            self._lock_fh = None
-        self.active = False
 
     def run_once(self) -> dict[str, dict[str, Any]]:
         results: dict[str, dict[str, Any]] = {}
@@ -627,20 +579,5 @@ class InboxPoller:
                 log.exception("inbox: %s の走査に失敗", label)
                 results[label] = {"root": str(root), "error": str(e)}
         self.last_results = results
-        self.last_run = _now_iso()
-        self.runs += 1
+        self._mark_run()
         return results
-
-    def _loop(self) -> None:
-        while not self._stop.is_set():
-            self.run_once()
-            self._stop.wait(self.interval)
-
-    def info(self) -> dict[str, Any]:
-        return {
-            "active": self.active,
-            "interval": self.interval,
-            "reason": self.reason,
-            "last_run": self.last_run,
-            "runs": self.runs,
-        }

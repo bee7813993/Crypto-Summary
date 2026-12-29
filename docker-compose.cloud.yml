@@ -72,6 +72,8 @@ services:
       # 走査して取り込む（docs/inbox-design.md）。
       - IMPORT_DIR=/data/inbox
       - INBOX_POLL_SECONDS=${INBOX_POLL_SECONDS:-30}
+      # GMOコインの口座を自動で同期する間隔（時間）。0 で無効。
+      - API_SYNC_INTERVAL_HOURS=${API_SYNC_INTERVAL_HOURS:-6}
 
       # --- ファイル同期の相手登録（下の syncthing サービスを使う場合） ---
       # 設定するとインポート画面から同期相手を登録できる（管理者のみ）。

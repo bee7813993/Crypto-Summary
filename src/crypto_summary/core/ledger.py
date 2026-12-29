@@ -5,6 +5,7 @@ import sqlite3
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 from .models import CanonicalTx, TxType
 
@@ -85,6 +86,21 @@ CREATE TABLE IF NOT EXISTS change_log (
     action   TEXT NOT NULL,
     tx_id    TEXT,
     detail   TEXT NOT NULL
+);
+-- 直近分しか返さない取引所 API（GMOコイン）の同期の記録。いつまで取れているか
+-- （trades_at / transfers_at / refunds_at）と、API では取れなかった期間（gaps: JSON の
+-- [{from, to}]）を残し、自動同期の期限と取得漏れの警告に使う。
+CREATE TABLE IF NOT EXISTS api_sync_state (
+    source       TEXT PRIMARY KEY,
+    exchange     TEXT NOT NULL,
+    attempted_at TEXT NOT NULL,
+    ok           INTEGER NOT NULL DEFAULT 0,
+    trades_at    TEXT,
+    transfers_at TEXT,
+    refunds_at   TEXT,
+    error        TEXT,
+    notes        TEXT NOT NULL DEFAULT '[]',
+    gaps         TEXT NOT NULL DEFAULT '[]'
 );
 """
 
@@ -217,6 +233,7 @@ class Ledger:
             )
             self._conn.execute("DELETE FROM transactions WHERE source=?", (source,))
             self._conn.execute("DELETE FROM cursors WHERE source=?", (source,))
+            self._conn.execute("DELETE FROM api_sync_state WHERE source=?", (source,))
             # このソースのバッチに含まれる tx_id 紐付けを削除し、
             # 孤立した import_batches レコードも合わせて消す
             self._conn.execute(
@@ -231,6 +248,7 @@ class Ledger:
             self._conn.execute("DELETE FROM exports")
             self._conn.execute("DELETE FROM transactions")
             self._conn.execute("DELETE FROM cursors")
+            self._conn.execute("DELETE FROM api_sync_state")
             self._conn.execute("DELETE FROM batch_txs")
             self._conn.execute("DELETE FROM import_batches")
         self._conn.commit()
@@ -552,6 +570,51 @@ class Ledger:
                 "origin": origin or "upload",
             })
         return result
+
+    def last_import_at(self, source: str, exchange: str) -> datetime | None:
+        """その口座に、その取引所の形式のファイルを最後に取り込んだ日時（UTC）。"""
+        row = self._conn.execute(
+            "SELECT MAX(imported_at) FROM import_batches WHERE source=? AND exchange=?",
+            (source, exchange),
+        ).fetchone()
+        if not row or not row[0]:
+            return None
+        return datetime.fromisoformat(row[0]).replace(tzinfo=timezone.utc)
+
+    # ------------------------------------------------------------------
+    # 取引所 API の同期の記録（core/api_sync.py）
+    # ------------------------------------------------------------------
+
+    _API_SYNC_COLS = (
+        "source", "exchange", "attempted_at", "ok", "trades_at", "transfers_at",
+        "refunds_at",
+        "error", "notes", "gaps",
+    )
+
+    def api_sync_state(self, source: str) -> dict | None:
+        row = self._conn.execute(
+            f"SELECT {', '.join(self._API_SYNC_COLS)} FROM api_sync_state WHERE source=?",
+            (source,),
+        ).fetchone()
+        if row is None:
+            return None
+        state = dict(zip(self._API_SYNC_COLS, row))
+        state["notes"] = json.loads(state["notes"])
+        state["gaps"] = json.loads(state["gaps"])
+        return state
+
+    def save_api_sync_state(self, source: str, **fields: Any) -> None:
+        """渡した項目だけを書き換える。初回は exchange と attempted_at が要る。"""
+        merged = {"ok": 0, "notes": [], "gaps": [], **(self.api_sync_state(source) or {}),
+                  **fields, "source": source}
+        for key in ("notes", "gaps"):
+            merged[key] = json.dumps(merged[key], ensure_ascii=False)
+        self._conn.execute(
+            f"INSERT OR REPLACE INTO api_sync_state ({', '.join(self._API_SYNC_COLS)}) "
+            f"VALUES ({', '.join('?' for _ in self._API_SYNC_COLS)})",
+            tuple(merged.get(c) for c in self._API_SYNC_COLS),
+        )
+        self._conn.commit()
 
     def has_import_batch(self, batch_id: str) -> bool:
         row = self._conn.execute(

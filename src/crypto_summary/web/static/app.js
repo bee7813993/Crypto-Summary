@@ -3383,15 +3383,29 @@ async function loadImportBatches() {
   }
 }
 
+// API口座の「最終同期」欄。自動同期の対象でない取引所は状態を持たないので "-"。
+function apiSyncStateHtml(a) {
+  if (!("last_sync_at" in a)) return "-";
+  const auto = a.auto_sync_hours
+    ? t("label.autoSync", { hours: a.auto_sync_hours }) : t("label.autoSyncOff");
+  let html = `<span style="white-space:nowrap">${a.last_sync_at ? escapeHtml(fmtDate(a.last_sync_at)) : t("label.neverSynced")}</span>`
+    + `<div class="sync-detail">${escapeHtml(auto)}</div>`;
+  if (a.last_error) {
+    html += `<div class="sync-detail warn">${escapeHtml(t("status.apiSyncFail", { error: a.last_error }))}</div>`;
+  }
+  return html + (a.warnings || []).map((w) =>
+    `<div class="sync-detail warn">⚠ ${escapeHtml(w)}</div>`).join("");
+}
+
 async function loadApiAccountsTable() {
   const tbody = document.querySelector("#import-api-accounts-table tbody");
   if (!tbody) return;
-  tbody.innerHTML = `<tr><td colspan="5" class="loading">${t("label.loading")}</td></tr>`;
+  tbody.innerHTML = `<tr><td colspan="6" class="loading">${t("label.loading")}</td></tr>`;
   try {
     const data = await fetchJSON("/api/account-apis");
     tbody.innerHTML = "";
     if (!data.accounts || data.accounts.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="5" class="muted">${t("label.noApiAccounts")}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" class="muted">${t("label.noApiAccounts")}</td></tr>`;
       return;
     }
     data.accounts.forEach((a) => {
@@ -3400,8 +3414,9 @@ async function loadApiAccountsTable() {
       tr.innerHTML = `
         <td><code style="font-family:monospace">${escapeHtml(a.source_id)}</code></td>
         <td>${escapeHtml(a.exchange_label || a.exchange)}</td>
-        <td>${escapeHtml(a.category)}</td>
+        <td>${a.exchange === "bybit" ? escapeHtml(a.category) : "-"}</td>
         <td style="white-space:nowrap">${escapeHtml(registeredAt)}</td>
+        <td>${apiSyncStateHtml(a)}</td>
         <td style="white-space:nowrap;display:flex;gap:6px;align-items:center">
           <button class="tx-link-btn btn-api-sync">${t("btn.sync")}</button>
           <button class="tx-link-btn btn-api-delete" style="border-color:#5a2a2a">${t("btn.delete")}</button>
@@ -3422,7 +3437,9 @@ async function loadApiAccountsTable() {
           const d = await resp.json();
           if (!resp.ok) throw new Error(d.detail || `HTTP ${resp.status}`);
           result.className = "settings-result ok";
-          result.textContent = t("status.apiSyncDone", { fetched: d.fetched, imported: d.imported, id: a.source_id });
+          result.innerHTML = escapeHtml(t("status.apiSyncDone", { fetched: d.fetched, imported: d.imported, id: a.source_id }))
+            + syncWarningHtml(d.warnings);
+          loadApiAccountsTable();
           loadImportAccountsTable();
           _txAccountsLoaded = false;
         } catch (err) {
@@ -3442,7 +3459,7 @@ async function loadApiAccountsTable() {
       tbody.appendChild(tr);
     });
   } catch (e) {
-    tbody.innerHTML = `<tr><td colspan="5" class="muted">${t("status.error")}${escapeHtml(e.message)}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">${t("status.error")}${escapeHtml(e.message)}</td></tr>`;
   }
 }
 
@@ -3525,6 +3542,15 @@ document.getElementById("import-csv-btn").addEventListener("click", async () => 
     result.classList.remove("hidden");
   }
 });
+
+// 取引所によって要る項目が違う（カテゴリは Bybit だけ、GMOコインは注意書きを出す）
+function updateApiExchangeFields() {
+  const exchange = document.getElementById("import-api-exchange").value;
+  document.getElementById("import-api-category-row").classList.toggle("hidden", exchange !== "bybit");
+  document.getElementById("import-api-gmo-hint").classList.toggle("hidden", exchange !== "gmo");
+}
+document.getElementById("import-api-exchange").addEventListener("change", updateApiExchangeFields);
+updateApiExchangeFields();  // 再読み込みでブラウザが選択を復元したときのため
 
 // API口座登録ボタン
 document.getElementById("import-api-register-btn").addEventListener("click", async () => {

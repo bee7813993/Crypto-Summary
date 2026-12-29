@@ -604,7 +604,9 @@
               <label class="settings-label" data-i18n="import.apiExchange">取引所</label>
               <select id="import-api-exchange" class="settings-input" style="max-width:240px">
                 <option value="bybit">Bybit</option>
+                <option value="gmo">GMOコイン</option>
               </select>
+              <p id="import-api-gmo-hint" class="settings-hint hidden" data-i18n="import.apiGmoHint">GMOコインの API で取れる売買は直近1日分だけです。登録すると数時間おきに自動で同期します。それより前の取引と販売所の取引は、取引レポート CSV で取り込んでください（CSV と同じソースIDにすると二重になりません）。API キーには参照系の機能だけを許可し、注文・振替・送付依頼は許可しないでください。</p>
             </div>
             <div class="settings-row">
               <label class="settings-label" data-i18n="import.apiSourceId">ソースID *</label>
@@ -644,6 +646,7 @@
                     <th data-i18n="th.exchange">取引所</th>
                     <th data-i18n="label.currency">カテゴリ</th>
                     <th data-i18n="th.registeredAt">登録日時</th>
+                    <th data-i18n="th.lastSync">最終同期</th>
                     <th data-i18n="th.action">操作</th>
                   </tr>
                 </thead>
