@@ -17,7 +17,7 @@ API キーの登録方法は2通りあります。
 
 サイドバーの **「インポート」** ページに、キーを登録するタブがあります。入力したキーは**暗号化**されてユーザーごとに保存され、テキストファイルの編集は不要です。
 
-- **「API連携」タブ** — 取引所（bitFlyer / Bybit）のキーを登録
+- **「API連携」タブ** — 取引所（Bybit / GMOコイン）のキーを登録（bitFlyer は CLI のみ）
   1. 取引所・ソースID（口座の表示名）・API キー・シークレットを入力
   2. 「登録して暗号化保存」を押す
   3. 登録済み一覧の「同期」ボタンでいつでも取得できる
@@ -108,6 +108,7 @@ cp .env.example .env
 | Bitcoin ウォレット取得 | `BITCOIN_ESPLORA_URL` | 不要（既定 mempool.space → blockstream.info の順。自前ノードに向けるときだけ、カンマ区切りで複数可） | — |
 | bitFlyer API 取得 | `BITFLYER_API_KEY` / `BITFLYER_API_SECRET` | bitFlyer を使うなら（Web 登録なら不要） | bitFlyer |
 | Bybit API 取得 | `BYBIT_API_KEY` / `BYBIT_API_SECRET` | Bybit を使うなら（Web 登録なら不要） | Bybit |
+| GMOコイン API 取得 | `GMO_API_KEY` / `GMO_API_SECRET` | CLI で GMOコインを使うなら（Web 登録なら不要。自動同期には Web か `account add-api` での登録が必要） | GMOコイン |
 | 価格取得の高速化 | `COINGECKO_API_KEY` | 任意（推奨） | CoinGecko |
 
 > CSV インポートだけを使う場合は、API キーは不要です（CoinGecko キーも任意）。
@@ -214,7 +215,7 @@ Indexer は 1 回の問い合わせを 10 秒で打ち切ります。取引が�
 
 ---
 
-## 取引所 API キー（bitFlyer / Bybit）
+## 取引所 API キー（bitFlyer / Bybit / GMOコイン）
 
 取引所の残高・取引履歴を API で自動取得します。**必ず読み取り専用権限のみ**を付与してください。
 
@@ -223,6 +224,7 @@ Indexer は 1 回の問い合わせを 10 秒で打ち切ります。取引が�
 - **出金・送付・注文の権限は絶対に付与しないこと**
 - bitFlyer：「資産残高を見る」「取引履歴を見る」**のみ**を付与
 - Bybit：Wallet（参照）/ Trade（参照）のみ。Withdraw / Transfer は付与しない
+- GMOコイン：下に挙げる参照系の機能のみ。注文・口座振替・暗号資産の送付依頼は付与しない
 
 ### bitFlyer
 
@@ -246,6 +248,28 @@ BYBIT_API_SECRET=your_api_secret
 
 > Bybit の API は直近の履歴しか返さない（約定は 7 日、入出金は 30 日）。
 > 過去の取引は CSV（取引所 `bybit`）で取り込む。手順は README の「Bybit の取り込み方」を参照。
+
+### GMOコイン
+
+1. GMOコインの会員ページで API キーを作成し、次の機能だけを許可する
+   （名前は [API ドキュメント](https://api.coin.z.com/docs/)の見出し）
+   - 資産残高を取得
+   - 最新の約定一覧 / 約定情報取得
+   - 日本円の入金履歴の取得 / 日本円の出金履歴の取得
+   - 暗号資産の預入履歴の取得 / 暗号資産の送付履歴の取得
+   - 取引所のレバレッジ手数料・取引手数料返金履歴の取得
+2. Web の「インポート」→「取引所 API」で、取引レポート CSV と同じソースIDを付けて登録する
+
+IP 制限を使う場合は、サーバーが外へ出るときの IP アドレスを登録する。
+CLI で 1 回だけ取るなら `.env` に設定してもよい（この場合は自動同期の対象にならない）：
+
+```ini
+GMO_API_KEY=your_api_key
+GMO_API_SECRET=your_api_secret
+```
+
+> GMOコインの約定（売買）の API は直近 1 日分しか返さない。過去の取引は CSV（取引所 `gmo`）で取り込む。
+> 手順は README の「GMOコインの取り込み方」を参照。
 
 ### キーを暗号化保存する場合（任意）
 

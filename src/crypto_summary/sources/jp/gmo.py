@@ -8,6 +8,9 @@
   暗号資産預入・送付      → DEPOSIT / WITHDRAW
   日本円入出金            → DEPOSIT / WITHDRAW (JPY)
   取引所現物 取引手数料返金→ REWARD
+
+同じ口座を API でも同期しているとき（sources/api/gmo.py）は、API から入れてあった
+同じ取引を CSV の行に置き換える（gmo_match.py）。
 """
 from __future__ import annotations
 
@@ -15,9 +18,14 @@ import csv
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ...core.models import CanonicalTx, TxType
 from ..base import CsvSourceAdapter, require_columns
+from .gmo_match import SKIP_EXCLUDED, supersede_api, trade_key
+
+if TYPE_CHECKING:
+    from ...core.ledger import Ledger
 
 _DATE_FMT = "%Y/%m/%d %H:%M"
 
@@ -104,6 +112,14 @@ class GmoCsvSource(CsvSourceAdapter):
 
         return txs
 
+    def reconcile(self, txs: list[CanonicalTx], ledger: Ledger) -> list[CanonicalTx]:
+        txs = super().reconcile(txs, ledger)
+        txs, replaced, dropped = supersede_api(txs, ledger, self.source_id)
+        self.replaced += replaced
+        for _ in range(dropped):
+            self._skip(SKIP_EXCLUDED)
+        return txs
+
     def _load_spot_trades(self, all_rows: list[dict]) -> list[CanonicalTx]:
         """現物取引（取引所・販売所）を注文単位に集約して CanonicalTx を生成する。
 
@@ -153,7 +169,7 @@ class GmoCsvSource(CsvSourceAdapter):
                 sent_asset, sent_amount = asset, qty
 
             # 精算区分+注文ID(or約定ID)で同一取引は常に同一IDになる（冪等性）
-            raw_key = f"{settlement}|{ts_str}|{order_id}|{asset}|{side}"
+            raw_key = trade_key(settlement, ts_str, order_id, asset, side)
 
             txs.append(CanonicalTx(
                 id=CanonicalTx.make_id(self.source_id, raw_key),

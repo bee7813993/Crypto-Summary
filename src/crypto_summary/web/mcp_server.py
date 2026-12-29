@@ -996,6 +996,8 @@ def build_mcp(
                 "account": web._display_name(a["source_id"], groups),
                 "kind": "exchange_api",
                 "detail": a.get("exchange_label") or a.get("exchange"),
+                **({"last_sync_at": a["last_sync_at"], "last_error": a["last_error"],
+                    "warnings": a["warnings"]} if "last_sync_at" in a else {}),
             })
         for w in wallets:
             out.append({
