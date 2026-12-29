@@ -333,7 +333,8 @@ def _summary(db_path: str, currency: str) -> dict:
     total_prev = str(sum(prev_values, Decimal("0"))) if prev_values else None
 
     # 取得できていない期間があると残高そのものが実際と違いうる
-    warnings.extend(_api_gap_warnings(db_path))
+    api_gaps = _api_gaps(db_path)
+    warnings.extend(g["message"] for g in api_gaps)
 
     return {
         "currency": currency,
@@ -345,6 +346,7 @@ def _summary(db_path: str, currency: str) -> dict:
         "prev_missing": prev_missing,
         "assets": assets,
         "warnings": warnings,
+        "api_gaps": api_gaps,
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -1105,8 +1107,11 @@ _API_EXCHANGE_LABELS: dict[str, str] = {
 }
 
 
-def _api_gap_warnings(db_path: str) -> list[str]:
-    """API では取れなかった期間がある口座の警告（取引レポート CSV が入ると消える）。"""
+def _api_gaps(db_path: str) -> list[dict[str, str]]:
+    """API では取れなかった期間がある口座の警告。
+
+    取引レポート CSV が入るか、画面で確認済みにすると（_dismiss_api_gap）消える。
+    """
     accounts = [a for a in SecretStore(db_path).list_accounts()
                 if a["exchange"] in api_sync.AUTO_SYNC]
     if not accounts:
@@ -1115,12 +1120,23 @@ def _api_gap_warnings(db_path: str) -> list[str]:
     ledger = Ledger(db_path)
     try:
         return [
-            f"{_display_name(a['source_id'], groups)}: {w}"
+            {"source_id": a["source_id"], "to": g["to"],
+             "message": f"{_display_name(a['source_id'], groups)}: {g['message']}"}
             for a in accounts
-            for w in api_sync.sync_status(ledger, a["source_id"])["gap_warnings"]
+            for g in api_sync.sync_status(ledger, a["source_id"])["gaps"]
         ]
     finally:
         ledger.close()
+
+
+def _dismiss_api_gap(db_path: str, source_id: str, body: dict[str, Any]) -> dict:
+    try:
+        until = datetime.fromisoformat(str(body.get("to") or ""))
+    except ValueError:
+        until = None
+    if until is None or until.tzinfo is None:
+        raise HTTPException(status_code=422, detail="期間の終わり（to）を指定してください")
+    return {"ok": True, "dismissed": api_sync.dismiss_gaps(db_path, source_id, until)}
 
 
 def _list_account_apis(db_path: str) -> dict:
@@ -2699,6 +2715,11 @@ def create_app(
     @app.post("/api/account-apis/{source_id}/sync")
     def sync_account_api(source_id: str, db: str = Depends(get_db_path)) -> dict:
         return _sync_account_api(db, source_id)
+
+    @app.post("/api/account-apis/{source_id}/dismiss-gap")
+    def dismiss_api_gap(source_id: str, body: dict[str, Any],
+                        db: str = Depends(get_db_path)) -> dict:
+        return _dismiss_api_gap(db, source_id, body)
 
     @app.get("/api/wallets")
     def list_wallets(db: str = Depends(get_db_path)) -> dict:

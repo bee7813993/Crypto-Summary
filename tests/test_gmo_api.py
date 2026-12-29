@@ -145,6 +145,10 @@ def status(db: str) -> dict:
         ledger.close()
 
 
+def gap_messages(db: str) -> list[str]:
+    return [g["message"] for g in status(db)["gaps"]]
+
+
 def write_csv(tmp_path: Path, *lines: str) -> Path:
     p = tmp_path / "2026_trading_report.csv"
     p.write_text(_HEADER + "\n" + "\n".join(lines) + "\n", encoding="utf-8-sig")
@@ -471,13 +475,46 @@ def test_gap_is_reported_until_a_csv_is_imported(server: FakeGmo, db: str, tmp_p
     assert any("2026-12-11 12:00〜2026-12-13 12:00" in w for w in r["warnings"])
     # 次に普通に同期できても、埋まるまでは残る
     sync(db, server, later + timedelta(hours=6))
-    assert len(status(db)["gap_warnings"]) == 1
+    assert len(gap_messages(db)) == 1
 
     import_csv(db, tmp_path, CSV_OTHERS[0])
     set_import_time(db, NOW + timedelta(days=1))      # 期間の途中までの CSV では埋まらない
-    assert len(status(db)["gap_warnings"]) == 1
+    assert len(gap_messages(db)) == 1
     set_import_time(db, later)
-    assert status(db)["gap_warnings"] == []
+    assert gap_messages(db) == []
+
+
+def test_dismissed_gap_stays_away_but_a_new_one_is_reported(server: FakeGmo, db: str):
+    sync(db, server)
+    later = NOW + timedelta(days=3)
+    sync(db, server, later)
+    end = datetime.fromisoformat(status(db)["gaps"][0]["to"])
+    assert api_sync.dismiss_gaps(db, "gmo", end - timedelta(seconds=1)) == 0
+    assert api_sync.dismiss_gaps(db, "gmo", end) == 1
+    assert gap_messages(db) == []
+    # 続けて同期しても戻らない（入出金の続きを取っている途中でも）
+    for hours in (1, 2, 8):
+        r = sync(db, server, later + timedelta(hours=hours))
+        assert not any("売買は API で取得できていません" in w for w in r["warnings"])
+    # 次に空いた期間は、確認済みの期間を含めずに知らせる
+    sync(db, server, later + timedelta(days=4))
+    assert len(gap_messages(db)) == 1 and "2026-12-14 20:00〜2026-12-17 12:00" in gap_messages(db)[0]
+
+
+def test_gap_dismissed_during_a_sync_does_not_come_back(server: FakeGmo, db: str):
+    sync(db, server)
+    later = NOW + timedelta(days=3)
+    sync(db, server, later)
+    real = server.data
+
+    def dismiss_midway(path: str, params: dict):
+        if "latestExecutions" in path:
+            api_sync.dismiss_gaps(db, "gmo", later)
+        return real(path, params)
+
+    server.data = dismiss_midway
+    sync(db, server, later + timedelta(hours=1))
+    assert gap_messages(db) == []
 
 
 def test_first_sync_long_after_the_csv(server: FakeGmo, db: str, tmp_path: Path):
@@ -485,7 +522,7 @@ def test_first_sync_long_after_the_csv(server: FakeGmo, db: str, tmp_path: Path)
     import_csv(db, tmp_path, CSV_OTHERS[0])
     set_import_time(db, NOW - timedelta(days=4))
     sync(db, server)
-    assert "2026-12-07 12:00〜2026-12-10 12:00" in status(db)["gap_warnings"][0]
+    assert "2026-12-07 12:00〜2026-12-10 12:00" in gap_messages(db)[0]
 
 
 def test_recent_csv_leaves_no_gap(server: FakeGmo, db: str, tmp_path: Path):
@@ -678,6 +715,26 @@ def test_web_sync_and_status(web, server: FakeGmo, db: str):
     ledger.close()
     assert "取引レポート CSV" in web.get("/api/summary").json()["warnings"][0]
     assert web.post("/api/sync-all").json()["results"][0]["warnings"]
+
+
+def test_web_dismiss_gap(web, db: str):
+    ledger = Ledger(db)
+    ledger.save_api_sync_state("gmo", exchange="gmo", attempted_at="2026-12-05T00:00:00+00:00", gaps=[
+        {"from": "2026-12-01T00:00:00+00:00", "to": "2026-12-03T00:00:00+00:00"}])
+    ledger.close()
+    summary = web.get("/api/summary").json()
+    gap = summary["api_gaps"][0]
+    assert summary["warnings"] == [gap["message"]] and gap["source_id"] == "gmo"
+    # 口座表の警告とも、文面で対応付けられる
+    acct = web.get("/api/account-apis").json()["accounts"][0]
+    assert acct["gaps"][0]["message"] in acct["warnings"] and acct["gaps"][0]["to"] == gap["to"]
+
+    url = "/api/account-apis/gmo/dismiss-gap"
+    for bad in ({}, {"to": "x"}, {"to": "2026-12-03T00:00:00"}):
+        assert web.post(url, json=bad).status_code == 422
+    assert web.post(url, json={"to": gap["to"]}).json() == {"ok": True, "dismissed": 1}
+    assert web.get("/api/summary").json()["warnings"] == []
+    assert web.get("/api/account-apis").json()["accounts"][0]["warnings"] == []
 
 
 def test_web_sync_error(web, server: FakeGmo):

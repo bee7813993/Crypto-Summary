@@ -7,7 +7,7 @@ GMOコインの約定 API は直近 1 日分しか返さない。1 日以上空�
 できるので、空いた分も次の同期でさかのぼって取る）。
   - ApiSyncPoller … サーバーが数時間おきに自動で同期する（API_SYNC_INTERVAL_HOURS）
   - 取得漏れの期間（gaps）… 空いた期間を台帳に記録し、その期間より後に取引レポート
-    CSV が取り込まれるまで警告を出し続ける
+    CSV が取り込まれるか、利用者が確認済みにするまで警告を出す
 """
 from __future__ import annotations
 
@@ -102,8 +102,24 @@ def sync_status(ledger: Ledger, source_id: str) -> dict[str, Any]:
         "last_sync_at": state.get("trades_at"),
         "last_error": state.get("error"),
         "warnings": [*(state.get("notes") or []), *map(_gap_message, gaps)],
-        "gap_warnings": [_gap_message(g) for g in gaps],
+        "gaps": [{"to": g["to"], "message": _gap_message(g)} for g in gaps],
     }
+
+
+def dismiss_gaps(db_path: str | Path, source_id: str, until: datetime) -> int:
+    """until までに終わる取得漏れの期間を確認済みにし、警告を出さないようにする。
+
+    その期間に取引が無かったときのため。後から新しく空いた期間は、また警告する。
+    """
+    ledger = Ledger(db_path)
+    try:
+        gaps = (ledger.api_sync_state(source_id) or {}).get("gaps") or []
+        rest = [g for g in gaps if _dt(g["to"]) > until]
+        if len(rest) < len(gaps):
+            ledger.save_api_sync_state(source_id, gaps=rest)
+        return len(gaps) - len(rest)
+    finally:
+        ledger.close()
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +180,6 @@ def _sync_gmo(
     finally:
         ledger.close()
 
-    gaps = _open_gaps(state.get("gaps") or [], csv_at)
     known = [d for d in (_dt(state.get("trades_at")), csv_at) if d]
     notes: list[str] = []
     fetched = imported = 0
@@ -179,7 +194,9 @@ def _sync_gmo(
             raise
         fetched += len(trades)
         imported += _store(db_path, source_id, trades)
-        # 前回の同期（または CSV）から 1 日以上空いていれば、その間の売買は取れていない
+        # 前回の同期（または CSV）から 1 日以上空いていれば、その間の売買は取れていない。
+        # 売買を取っている間に確認済みにされた期間が戻らないよう、記録は読み直す
+        gaps = _open_gaps(_saved_gaps(db_path, source_id), csv_at)
         if known and max(known) < horizon:
             gaps = _add_gap(gaps, max(known), horizon)
 
@@ -229,6 +246,14 @@ def _sync_gmo(
             "（日本時間）より前の取引は、取引レポート CSV を取り込んでください")
     return {"ok": True, "fetched": fetched, "imported": imported,
             "source_id": source_id, "warnings": warnings}
+
+
+def _saved_gaps(db_path: str | Path, source_id: str) -> list[dict]:
+    ledger = Ledger(db_path)
+    try:
+        return (ledger.api_sync_state(source_id) or {}).get("gaps") or []
+    finally:
+        ledger.close()
 
 
 def _save_state(db_path: str | Path, source_id: str, **fields: Any) -> None:

@@ -318,6 +318,13 @@ tbody tr:hover { background: var(--bg-elev); }
   background: #3a2d00; border: 1px solid #6b5400; color: #f0d77a;
   border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; font-size: 13px;
 }
+.gap-dismiss {
+  background: none; border: 1px solid currentColor; color: inherit;
+  border-radius: 6px; padding: 1px 8px; margin-left: 4px; font-size: 12px;
+  cursor: pointer; white-space: nowrap;
+}
+.gap-dismiss:hover { opacity: 0.75; }
+.gap-dismiss:disabled { opacity: 0.5; cursor: default; }
 .toggle-row { text-align: center; margin-top: 12px; }
 .link-btn {
   background: none; border: none; color: var(--accent);
