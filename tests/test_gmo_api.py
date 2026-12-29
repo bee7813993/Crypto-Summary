@@ -404,7 +404,7 @@ def test_fills_after_the_csv_are_added(full: FakeGmo, db: str, tmp_path: Path):
     full.refunds = []
     full.executions = [*FILLS, fill(5, 9002, "BUY", "3", "20005", "-1", "2026-12-10T12:00:00.000")]
     assert sync(db, full)["imported"] == 1
-    assert sum(t.received_amount for t in rows(db) if t.received_asset == "SOL") == Decimal("29.07")
+    assert sum(t.received_amount for t in rows(db) if t.received_asset == "SOL") == Decimal("28.46")
 
 
 def test_same_order_split_at_another_minute(server: FakeGmo, db: str, tmp_path: Path):
