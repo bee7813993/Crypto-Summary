@@ -480,7 +480,36 @@ function navigateToTransactions({ account = null, asset = null, since = null, un
 
 // ---- ダッシュボード ----
 
-function renderWarnings(warnings) {
+// 取得漏れの警告（gaps にあるもの）には、確認済みにして消すボタンを付ける
+function warningHtml(warning, gaps, sourceId) {
+  const gap = (gaps || []).find((g) => g.message === warning);
+  const button = gap
+    ? ` <button class="gap-dismiss" data-id="${escapeHtml(gap.source_id || sourceId)}" data-to="${escapeHtml(gap.to)}" title="${escapeHtml(t("tip.gapDismiss"))}">${escapeHtml(t("btn.gapDismiss"))}</button>`
+    : "";
+  return `⚠ ${escapeHtml(warning)}${button}`;
+}
+
+document.addEventListener("click", async (e) => {
+  const btn = e.target.closest(".gap-dismiss");
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    const resp = await fetch(apiUrl(`/api/account-apis/${encodeURIComponent(btn.dataset.id)}/dismiss-gap`), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ to: btn.dataset.to }),
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.detail || `HTTP ${resp.status}`);
+    if (btn.closest("#warnings")) load();
+    else loadApiAccountsTable();
+  } catch (err) {
+    btn.disabled = false;
+    alert(t("status.gapDismissFail", { error: err.message }));
+  }
+});
+
+function renderWarnings(warnings, gaps) {
   const el = document.getElementById("warnings");
   if (!warnings || warnings.length === 0) {
     el.classList.add("hidden");
@@ -488,7 +517,7 @@ function renderWarnings(warnings) {
     return;
   }
   el.classList.remove("hidden");
-  el.innerHTML = "⚠ " + warnings.map((w) => escapeHtml(w)).join("<br>⚠ ");
+  el.innerHTML = warnings.map((w) => warningHtml(w, gaps)).join("<br>");
 }
 
 function isSmall(asset, currency) {
@@ -600,7 +629,7 @@ function renderSummary(data) {
   }
 
   renderChart(slices, cur, total);
-  renderWarnings(data.warnings);
+  renderWarnings(data.warnings, data.api_gaps);
 }
 
 function renderSources(data) {
@@ -3394,7 +3423,7 @@ function apiSyncStateHtml(a) {
     html += `<div class="sync-detail warn">${escapeHtml(t("status.apiSyncFail", { error: a.last_error }))}</div>`;
   }
   return html + (a.warnings || []).map((w) =>
-    `<div class="sync-detail warn">⚠ ${escapeHtml(w)}</div>`).join("");
+    `<div class="sync-detail warn">${warningHtml(w, a.gaps, a.source_id)}</div>`).join("");
 }
 
 async function loadApiAccountsTable() {
